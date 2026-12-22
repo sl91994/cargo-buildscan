@@ -56,6 +56,9 @@ jobs:
 
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
+      
+      - name: Fetch dependencies
+        run: cargo fetch --locked
 
       - name: Test
         run: cargo test --all-features
