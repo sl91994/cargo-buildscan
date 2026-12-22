@@ -11,6 +11,7 @@ use crate::{
     config::{self, unanalyzable},
     judge::{Finding, Rule},
     locate::BuildScript,
+    names::ident_name,
     source::Source,
 };
 
@@ -86,10 +87,17 @@ fn external_mod_message(name: impl Display, path: Option<&str>) -> String {
 
 /// `message` の構築: `include_str!("x.md") (included file is not loaded)` (arg が無ければ `(..)`)
 fn include_message(name: &syn::Ident, arg: Option<&str>) -> String {
+    let name = ident_name(name);
+
     match arg {
         Some(a) => format!("{name}!({a:?}) (included file is not loaded)"),
         None => format!("{name}!(..) (included file is not loaded)"),
     }
+}
+
+/// `include!` 類のマクロ名か (`r#include` も同じ名前として扱う)
+fn is_include_macro(name: &syn::Ident) -> bool {
+    unanalyzable::INCLUDE_MACROS.contains(&ident_name(name).as_str())
 }
 
 /// トークン列の先頭が文字列リテラルなら，その値を返す
@@ -135,8 +143,7 @@ impl ExternalInputs<'_> {
             match &tokens[i..] {
                 // include_str!
                 [TokenTree::Ident(name), TokenTree::Punct(bang), rest @ ..]
-                    if unanalyzable::INCLUDE_MACROS.iter().any(|im| name == im)
-                        && bang.as_char() == '!' =>
+                    if is_include_macro(name) && bang.as_char() == '!' =>
                 {
                     // include! の引数を取得
                     let arg = match rest.first() {
@@ -190,7 +197,7 @@ impl<'ast> syn::visit::Visit<'ast> for ExternalInputs<'_> {
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         // mac.path の末尾が INCLUDE_MACROS なら report
         if let Some(seg) = mac.path.segments.last()
-            && unanalyzable::INCLUDE_MACROS.iter().any(|im| seg.ident == im)
+            && is_include_macro(&seg.ident)
         {
             // include! の引数を取得
             let arg = first_str_lit(mac.tokens.clone());
@@ -405,6 +412,9 @@ mod tests {
             (r#"fn f() { include_str!(r"x"); }"#, &[((1, 10), r#"include_str!("x")"#)]),
             (r#"fn f() { include_str!("x",); }"#, &[((1, 10), r#"include_str!("x")"#)]),
             (r#"include!(concat!(env!("OUT_DIR"), "/b.rs"));"#, &[((1, 1), r#"include!(..)"#)]),
+            // `r#` 付き
+            (r#"fn f() { r#include_str!("x"); }"#, &[((1, 10), r#"include_str!("x")"#)]),
+            (r#"fn f() { std::r#include!("x"); }"#, &[((1, 15), r#"include!("x")"#)]),
             // 属性内の include! 類のマクロ
             (
                 r#"#[doc = include_str!("README.md")] fn f() {}"#,
@@ -420,6 +430,8 @@ mod tests {
             // マクロ内の include! 類のマクロ
             (r#"println!("{}", include_str!("x"));"#, &[((1, 16), r#"include_str!("x")"#)]),
             (r#"vec![format!("{}", include_str!("x"))];"#, &[((1, 20), r#"include_str!("x")"#)]),
+            // `r#` 付き
+            (r#"println!("{}", r#include_str!("x"));"#, &[((1, 16), r#"include_str!("x")"#)]),
             // マクロ内の外部mod
             (r#"cfg_if! { if #[cfg(unix)] { mod unix; } }"#, &[((1, 29), r#"mod unix;"#)]),
             (r#"m! { pub mod x; }"#, &[((1, 10), r#"mod x;"#)]),
