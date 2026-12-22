@@ -26,10 +26,11 @@ pub mod unanalyzable {
     pub const INCLUDE_MACROS: &[&str] = &["include", "include_str", "include_bytes"];
 
     /// そのモジュール自体からのグロブインポートを `unanalyzable` にするモジュール (`std`)
-    pub const GLOB_FORBIDDEN_MODULES: &[ModulePath] = &[]; // TODO: #12
+    pub const GLOB_FORBIDDEN_MODULES: &[ModulePath] = &[&["std"]];
 
     /// そのモジュールと配下からのグロブインポートを `unanalyzable` にするモジュール (`std::process`，`std::fs`，`std::env`，`std::os`)
-    pub const GLOB_FORBIDDEN_PREFIXES: &[ModulePath] = &[]; // TODO: #12
+    pub const GLOB_FORBIDDEN_PREFIXES: &[ModulePath] =
+        &[&["std", "process"], &["std", "fs"], &["std", "env"], &["std", "os"]];
 }
 
 /// `net`: ネットワークの使用 (#18)
