@@ -29,11 +29,19 @@ pub(crate) fn ident_name(ident: &syn::Ident) -> String {
 }
 
 /// `path` の先頭が `prefix` に一致するか照合する (セグメント単位)
-fn starts_with(path: &[String], prefix: &[&str]) -> bool {
+pub(crate) fn starts_with(path: &[String], prefix: &[&str]) -> bool {
     // path の先頭から prefix と同じ長さで切り出す
     let head = path.get(..prefix.len());
     // prefix と先頭比較する
     head.is_some_and(|h| h == prefix)
+}
+
+/// `path` の末尾が `suffix` に一致するか照合する (セグメント単位)
+pub(crate) fn ends_with(path: &[String], suffix: &[&str]) -> bool {
+    // suffix の方が長い場合は末尾一致が起き得ないため false を返す
+    let Some(start) = path.len().checked_sub(suffix.len()) else { return false };
+    // start から末尾までを切り出し，suffix と比較する
+    path.get(start..).is_some_and(|tail| tail == suffix)
 }
 
 /// 名前 -> 完全パスの表 (例: `String` -> `std::string::String`)
@@ -301,8 +309,8 @@ mod tests {
     use crate::{
         judge::{Finding, Rule},
         names::{
-            Aliases, MAX_CANDIDATES, Segments, UseKind, collect, flatten_use, forbidden_globs,
-            segments,
+            Aliases, MAX_CANDIDATES, Segments, UseKind, collect, ends_with, flatten_use,
+            forbidden_globs, segments,
         },
         source::Source,
     };
@@ -529,5 +537,44 @@ mod tests {
 
         let site = finding.site.as_ref().unwrap();
         assert_eq!((site.location.line, site.location.column), (2, 14));
+    }
+
+    /// ends_with() のテスト
+    #[test]
+    fn test_ends_with() {
+        // (path, suffix, 期待値)
+        let cases: &[(&str, &str, bool)] = &[
+            // 一致: 末尾が suffix と一致する
+            ("a::Command::new", "Command::new", true),
+            ("a::b::c", "c", true),
+            // 完全一致: path と suffix が同じ
+            ("Command::new", "Command::new", true),
+            ("a::b::c", "a::b::c", true),
+            // 空の suffix は常に一致する (starts_with と同じ挙動)
+            ("a::b::c", "", true),
+            ("", "", true),
+            // suffix の方が長い
+            ("new", "Command::new", false),
+            ("a::b::c", "z::a::b::c", false),
+            ("", "a", false),
+            // 途中だけ一致: Command::new::x の末尾は x
+            ("Command::new::x", "Command::new", false),
+            // セグメント単位で比較: MyCommand::new の末尾は Command ではない
+            ("MyCommand::new", "Command::new", false),
+            ("abc", "bc", false),
+            // 不一致
+            ("a::b::c", "a::b", false),
+            ("a::b::c", "x::b::c", false),
+        ];
+
+        for (i, (path, suffix, expected)) in cases.iter().enumerate() {
+            let path = if path.is_empty() { Vec::new() } else { segs(path) };
+            let suffix = if suffix.is_empty() { Vec::new() } else { segs(suffix) };
+            assert_eq!(
+                ends_with(&path, &suffix.iter().map(String::as_str).collect::<Vec<_>>()),
+                *expected,
+                "case {i}: path={path:?}, suffix={suffix:?}"
+            );
+        }
     }
 }
