@@ -8,6 +8,8 @@ use crate::{
     source::Source,
 };
 
+/// パスの区切り文字
+pub const SEPARATOR: &str = "::";
 /// パスのセグメント列 (識別子のみ．ジェネリクス引数，先頭の `::`，`r#` は除く)
 pub type Segments = Vec<String>;
 
@@ -309,7 +311,7 @@ mod tests {
     use crate::{
         judge::{Finding, Rule},
         names::{
-            Aliases, MAX_CANDIDATES, Segments, UseKind, collect, ends_with, flatten_use,
+            Aliases, MAX_CANDIDATES, SEPARATOR, Segments, UseKind, collect, ends_with, flatten_use,
             forbidden_globs, segments,
         },
         source::Source,
@@ -336,7 +338,6 @@ mod tests {
 
     /// `"std::fs"` を `::` で分割して，`Segments` にする
     fn segs(s: &str) -> Segments {
-        const SEPARATOR: &str = "::";
         s.split(SEPARATOR).map(String::from).collect()
     }
 
