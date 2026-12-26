@@ -1,6 +1,10 @@
 use proc_macro2::Span;
 
-use crate::source::{Location, Source};
+use crate::{
+    config::{ModulePath, PathSuffix},
+    names::{Segments, ends_with, starts_with},
+    source::{Location, Source},
+};
 
 /// finding の分類，出力用に "set-executable" 等の文字列へ変換する
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -87,10 +91,65 @@ impl Finding {
     }
 }
 
+/// パスの出現位置
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathPos {
+    /// 関数呼び出しの関数側 (`Command::new(..)`)
+    Callee,
+    /// 値としての出現 (`let f = Command::new;`，`.map(PathBuf::from)`)
+    Value,
+    /// use 文
+    Use,
+    /// 型，パターン，構造体式など
+    Other,
+}
+
+/// 置き換え後の候補を持つパス
+#[derive(Debug)]
+pub struct PathRef {
+    /// 元の表記 (`env::temp_dir`)．message に使う
+    pub display: String,
+    /// `Aliases::expand` の結果
+    /// `use` の別名を展開して得た，そのパスが指しうる絶対パス
+    pub candidates: Vec<Segments>,
+    /// 先頭のセグメントの `span`
+    pub span: Span,
+}
+
+impl PathRef {
+    /// 関数・型: いずれかの候補の末尾が `suffix` に一致
+    /// 使用例: `spawn` / `fs_write`
+    pub fn ends_with(&self, suffix: PathSuffix) -> bool {
+        self.candidates.iter().any(|candidate| ends_with(candidate, suffix))
+    }
+
+    /// モジュール: いずれかの候補の先頭が `module` に一致
+    /// 使用例: `net`
+    pub fn starts_with(&self, module: ModulePath) -> bool {
+        self.candidates.iter().any(|candidate| starts_with(candidate, module))
+    }
+
+    /// いずれかの候補の最後のセグメントが `names` のどれか
+    /// 使用例: `set-executable`
+    pub fn last_is(&self, names: &[&str]) -> bool {
+        self.candidates
+            .iter()
+            .any(|candidate| candidate.last().is_some_and(|name| names.contains(&name.as_str())))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::source::tests::span_of;
+
+    /// 候補の一覧から `PathRef` を組み立てる
+    /// 例: `["a::b"]` -> candidates が `[["a", "b"]]`
+    fn path_ref_of(candidates: &[&str]) -> PathRef {
+        let candidates =
+            candidates.iter().map(|s| s.split("::").map(|seg| seg.to_string()).collect()).collect();
+        PathRef { display: "dummy_display".to_string(), candidates, span: Span::call_site() }
+    }
 
     #[test]
     fn rule_ids_and_severities_match_readme() {
@@ -149,5 +208,54 @@ mod tests {
 
         assert_eq!(finding.file, "build.rs");
         assert_eq!(finding.site, None);
+    }
+
+    /// `PathRef` の各メソッドに対するテスト
+    /// [(candidates, 引数, 期待値)]
+    mod path_ref_methods {
+        use super::*;
+        /// `PathRef::ends_with()` に対するテスト
+        #[test]
+        fn test_ends_with() {
+            let cases = [
+                (vec!["C::new", "std::process::Command::new"], &["Command", "new"][..], true),
+                (vec!["C::new", "std::fs::write"], &["Command", "new"][..], false),
+                (vec![], &["Command", "new"][..], false),
+                (vec![], &[][..], false),
+            ];
+
+            for (candidates, suffix, want) in cases {
+                assert_eq!(path_ref_of(&candidates).ends_with(suffix), want, "{candidates:?}");
+            }
+        }
+
+        /// `PathRef::starts_with()` に対するテスト
+        #[test]
+        fn test_starts_with() {
+            let cases = [
+                (vec!["TcpStream", "std::net::TcpStream"], &["std", "net"][..], true),
+                (vec!["my::std::net"], &["std", "net"][..], false),
+                (vec![], &[][..], false),
+            ];
+
+            for (candidates, prefix, want) in cases {
+                assert_eq!(path_ref_of(&candidates).starts_with(prefix), want, "{candidates:?}");
+            }
+        }
+
+        /// `PathRef::last_is()` に対するテスト
+        #[test]
+        fn test_last_is() {
+            let cases = [
+                (vec!["fs::set_permissions"], &["set_mode", "set_permissions"][..], true),
+                (vec!["set_mode::x"], &["set_mode"][..], false),
+                (vec!["sp", "std::fs::set_permissions"], &["set_permissions"][..], true),
+                (vec![], &[][..], false),
+            ];
+
+            for (candidates, names, want) in cases {
+                assert_eq!(path_ref_of(&candidates).last_is(names), want, "{candidates:?}");
+            }
+        }
     }
 }
