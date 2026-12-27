@@ -232,10 +232,37 @@ fn type_path(mut ty: &syn::Type) -> Option<&syn::Path> {
     }
 }
 
+/// 各ルールが実装するフック．既定の実装は何もしない
+#[allow(unused_variables)]
+pub trait Check {
+    /// パスの全ての出現 (呼び出しの関数側も含む)
+    fn path(&self, cx: &mut Context, path: &PathRef, pos: PathPos) {}
+    /// 関数側がパスの関数呼び出し
+    fn call(&self, cx: &mut Context, callee: &PathRef, call: &syn::ExprCall) {}
+    fn method_call(&self, cx: &mut Context, call: &syn::ExprMethodCall) {}
+    fn extern_crate(&self, cx: &mut Context, item: &syn::ItemExternCrate) {}
+    fn macro_call(&self, cx: &mut Context, mac: &syn::Macro) {}
+}
+
+/// ルールの一覧
+const CHECKS: &[&dyn Check] = &[];
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{names::flatten_use, source::tests::span_of};
+
+    /// `Command::new` を報告するだけのルール
+    struct Dummy;
+
+    impl Check for Dummy {
+        fn path(&self, cx: &mut Context, path: &PathRef, _pos: PathPos) {
+            let suffix: &[&str] = &["Command", "new"];
+            if path.ends_with(suffix) {
+                cx.report(Rule::Spawn, path.span, path.display.clone());
+            }
+        }
+    }
 
     /// 候補の一覧から `PathRef` を組み立てる
     /// 例: `["a::b"]` -> candidates が `[["a", "b"]]`
@@ -466,20 +493,44 @@ mod tests {
                 }
             }
         }
+
+        /// `Context::report()` に対するテスト
+        #[test]
+        fn test_report() {
+            let source = Source::new(
+                "build.rs".to_string(),
+                "fn main() {\n ureq::get(url);\n}\n".to_string(),
+            );
+            let aliases = Aliases::default();
+            let mut cx = Context { source: &source, aliases: &aliases, findings: Vec::new() };
+            let span = span_of(&source, "ureq");
+            cx.report(Rule::Net, span, "ureq::get".to_string());
+
+            let want_finding = Finding::at(Rule::Net, &source, span, "ureq::get".to_string());
+
+            assert_eq!(cx.findings, vec![want_finding], "report");
+        }
     }
 
-    /// `Context::report()` に対するテスト
+    /// `&dyn Check` 経由で正常に呼べること
     #[test]
-    fn test_report() {
-        let source =
-            Source::new("build.rs".to_string(), "fn main() {\n ureq::get(url);\n}\n".to_string());
+    fn test_check_call() {
+        let checks: &[&dyn Check] = &[&Dummy];
+        let source = Source::new("build.rs".to_string(), String::new());
         let aliases = Aliases::default();
         let mut cx = Context { source: &source, aliases: &aliases, findings: Vec::new() };
-        let span = span_of(&source, "ureq");
-        cx.report(Rule::Net, span, "ureq::get".to_string());
 
-        let want_finding = Finding::at(Rule::Net, &source, span, "ureq::get".to_string());
+        // finding が1件増える
+        checks[0].path(&mut cx, &path_ref_of(&["Command::new"]), PathPos::Callee);
+        assert_eq!(cx.findings.len(), 1, "Command::new は報告する");
 
-        assert_eq!(cx.findings, vec![want_finding], "report");
+        // finding が増えない
+        checks[0].path(&mut cx, &path_ref_of(&["fs::write"]), PathPos::Callee);
+        assert_eq!(cx.findings.len(), 1, "fs::write は報告しない");
+
+        // finding が増えない (既定の空実装が呼ばれる)
+        let item = syn::parse_str::<syn::ItemExternCrate>("extern crate ureq;").unwrap();
+        checks[0].extern_crate(&mut cx, &item);
+        assert_eq!(cx.findings.len(), 1, "既定の空実装が呼ばれる");
     }
 }
