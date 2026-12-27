@@ -1,12 +1,16 @@
 use proc_macro2::Span;
+use syn::visit::Visit;
 
 use crate::{
     config::{ModulePath, PathSuffix},
-    names::{Aliases, SEPARATOR, Segments, UseEntry, UseKind, ends_with, segments, starts_with},
+    names::{
+        Aliases, SEPARATOR, Segments, UseEntry, UseKind, ends_with, flatten_use, segments,
+        starts_with,
+    },
     source::{Location, Source},
 };
 
-/// finding の分類，出力用に "set-executable" 等の文字列へ変換する
+/// `finding` の分類，出力用に "set-executable" 等の文字列へ変換する
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Rule {
     /// `std::net`，`std::os::unix::net` の使用．
@@ -247,10 +251,140 @@ pub trait Check {
 /// ルールの一覧
 const CHECKS: &[&dyn Check] = &[];
 
+/// 構文木を巡回し発見したものを `PathRef` に変換して，各ルールのフックに通知する
+struct Visitor<'a> {
+    /// `PathRef` への変換と，`finding` の収集
+    cx: Context<'a>,
+    /// 通知先のルール
+    checks: &'a [&'a dyn Check],
+}
+
+impl Visitor<'_> {
+    /// 全てのルールの `path()` フックを呼ぶ
+    fn emit_path(&mut self, path: &PathRef, pos: PathPos) {
+        for check in self.checks {
+            check.path(&mut self.cx, path, pos);
+        }
+    }
+
+    /// 報告済みパスの内側 (`qself` の型とジェネリクス引数) だけを走査する
+    fn walk_inner(&mut self, expr: &syn::ExprPath) {
+        if let Some(q) = &expr.qself {
+            self.visit_qself(q);
+        };
+
+        syn::visit::visit_path(self, &expr.path);
+    }
+}
+
+impl<'ast> Visit<'ast> for Visitor<'_> {
+    /// 関数呼び出しの関数側を `Callee` として通知し，その内側と引数を走査する
+    ///
+    /// 既定の走査に任せると，関数側が `Value` としても届くため，自分で分けて走査する．
+    /// 関数側がパスでないもの (`(f)(x)` など) は，既定の走査に任せる
+    /// - 例: `Command::new(x)` -> `Command::new` (`Callee`)，`x` (`Value`)
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        // 関数側がパスでなければ，既定の走査に任せる
+        let syn::Expr::Path(func) = &*call.func else {
+            syn::visit::visit_expr_call(self, call);
+            return;
+        };
+
+        let path_ref = self.cx.path_ref(func.qself.as_ref(), &func.path);
+        self.emit_path(&path_ref, PathPos::Callee);
+
+        for check in self.checks {
+            // 各ルールの `call()` フックを呼ぶ
+            check.call(&mut self.cx, &path_ref, call);
+        }
+
+        self.walk_inner(func);
+
+        for arg in &call.args {
+            self.visit_expr(arg);
+        }
+    }
+
+    /// 値として現れたパスを `Value` として通知し，その内側を走査する
+    /// - 例: `let f = Command::new;` -> `Command::new` (`Value`)
+    fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
+        let path_ref = self.cx.path_ref(expr.qself.as_ref(), &expr.path);
+        self.emit_path(&path_ref, PathPos::Value);
+        self.walk_inner(expr);
+    }
+
+    /// 型や構造体式などのパスを `Other` として通知し，ジェネリクス引数を走査する
+    /// - 例: `Vec<Command>` -> `Vec` (`Other`)，`Command` (`Other`)
+    fn visit_path(&mut self, path: &'ast syn::Path) {
+        let path_ref = self.cx.path_ref(None, path);
+        self.emit_path(&path_ref, PathPos::Other);
+        syn::visit::visit_path(self, path);
+    }
+
+    /// `use` 文を1項目ずつに分け，`Use` として通知する
+    /// - 例: `use std::{fs, net::*};` -> `std::fs` (`Use`)，`std::net::*` (`Use`)
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        let use_entries = flatten_use(item);
+        for entry in use_entries {
+            let path_ref = self.cx.use_ref(&entry);
+            self.emit_path(&path_ref, PathPos::Use);
+        }
+    }
+
+    /// `extern crate` を各ルールに通知する．`syn::Path` を持たないため，`path()` フックには届かない
+    /// - 例: `extern crate ureq as u;` -> `extern_crate()` フックに `item`
+    fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
+        for check in self.checks {
+            check.extern_crate(&mut self.cx, item);
+        }
+    }
+
+    /// メソッド呼び出しを各ルールに通知し，レシーバと引数を走査する
+    /// - 例: `perms.set_mode(0o755)` -> `method_call()` フックに `call`
+    fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
+        for check in self.checks {
+            check.method_call(&mut self.cx, call);
+        }
+        syn::visit::visit_expr_method_call(self, call);
+    }
+
+    /// マクロ呼び出しを各ルールに通知する．マクロ名と中身は走査しない
+    /// - 例: `println!("{:?}", Command::new("sh"))` -> `macro_call()` フックに `mac` のみ
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        for check in self.checks {
+            check.macro_call(&mut self.cx, mac);
+        }
+    }
+
+    /// 属性は操作ではないため，何もしない (既定の走査では `cfg` などが `Other` として届く)
+    /// - 例: `#[cfg(unix)]` -> 通知なし
+    fn visit_attribute(&mut self, _attr: &'ast syn::Attribute) {}
+}
+
+/// `checks` のルールで `file` を巡回し，発見した `finding` を返す
+fn run(
+    file: &syn::File,
+    source: &Source,
+    aliases: &Aliases,
+    checks: &[&dyn Check],
+) -> Vec<Finding> {
+    let cx = Context { source, aliases, findings: Vec::new() };
+    let mut visitor = Visitor { cx, checks };
+    visitor.visit_file(file); // 巡回開始
+    visitor.cx.findings
+}
+
+/// 全てのルール (`CHECKS`) で build script を判定する
+/// - 例: `fn main() {}` -> `[]`
+pub fn judge(file: &syn::File, source: &Source, aliases: &Aliases) -> Vec<Finding> {
+    run(file, source, aliases, CHECKS)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{names::flatten_use, source::tests::span_of};
+    use std::cell::RefCell;
 
     /// `Command::new` を報告するだけのルール
     struct Dummy;
@@ -262,6 +396,43 @@ mod tests {
                 cx.report(Rule::Spawn, path.span, path.display.clone());
             }
         }
+    }
+
+    /// 届いた通知を順に記録するルール
+    #[derive(Default)]
+    struct Recorder(RefCell<Vec<String>>);
+
+    impl Check for Recorder {
+        fn path(&self, _cx: &mut Context, path: &PathRef, pos: PathPos) {
+            self.0.borrow_mut().push(format!("{} {:?}", path.display, pos));
+        }
+
+        fn call(&self, _cx: &mut Context, callee: &PathRef, _call: &syn::ExprCall) {
+            self.0.borrow_mut().push(format!("call {}", callee.display));
+        }
+
+        fn method_call(&self, _cx: &mut Context, call: &syn::ExprMethodCall) {
+            self.0.borrow_mut().push(format!("method {}", call.method));
+        }
+
+        fn extern_crate(&self, _cx: &mut Context, item: &syn::ItemExternCrate) {
+            self.0.borrow_mut().push(format!("extern {}", item.ident));
+        }
+
+        fn macro_call(&self, _cx: &mut Context, mac: &syn::Macro) {
+            self.0.borrow_mut().push(format!("macro {}", segments(&mac.path).join(SEPARATOR)));
+        }
+    }
+
+    /// `src` を巡回し，届いた通知を順に返す
+    /// - 例: `fn f(c: Command) {}` -> `["Command Other"]`
+    fn record(src: &str) -> Vec<String> {
+        let file = syn::parse_file(src).unwrap();
+        let aliases = Aliases::build(&file);
+        let source = Source::new("build.rs".to_string(), String::new());
+        let recorder = Recorder::default();
+        let _ = run(&file, &source, &aliases, &[&recorder]);
+        recorder.0.into_inner()
     }
 
     /// 候補の一覧から `PathRef` を組み立てる
@@ -532,5 +703,77 @@ mod tests {
         let item = syn::parse_str::<syn::ItemExternCrate>("extern crate ureq;").unwrap();
         checks[0].extern_crate(&mut cx, &item);
         assert_eq!(cx.findings.len(), 1, "既定の空実装が呼ばれる");
+    }
+
+    /// 構文ごとに，届く通知の種類と順番を確認する
+    #[test]
+    fn visitor_notifies_checks() {
+        // [(src, 期待値)]
+        let cases: [(&str, &[&str]); 11] = [
+            ("fn main() {}", &[]),
+            ("fn f(c: Command) {}", &["Command Other"]),
+            (
+                "fn m() { foo(Command::new(x)); }",
+                &["foo Callee", "call foo", "Command::new Callee", "call Command::new", "x Value"],
+            ),
+            ("fn m() { let f = Command::new; }", &["Command::new Value"]),
+            (
+                "fn m() { <Command>::new(x); }",
+                &["<Command>::new Callee", "call <Command>::new", "Command Other", "x Value"],
+            ),
+            (
+                "fn m() { Vec::<std::net::TcpStream>::new(); }",
+                &["Vec::new Callee", "call Vec::new", "std::net::TcpStream Other"],
+            ),
+            ("use std::{fs, net::*};", &["std::fs Use", "std::net::* Use"]),
+            ("extern crate ureq as u;", &["extern ureq"]),
+            (
+                "fn m() { Command::new(x).arg(y).spawn(); }",
+                &[
+                    "method spawn",
+                    "method arg",
+                    "Command::new Callee",
+                    "call Command::new",
+                    "x Value",
+                    "y Value",
+                ],
+            ),
+            (r#"fn m() { println!("{:?}", Command::new("sh")); }"#, &["macro println"]),
+            ("#[cfg(unix)] fn m() {}", &[]),
+        ];
+
+        for (src, want) in cases {
+            assert_eq!(record(src), want, "{src}");
+        }
+    }
+
+    /// ルールが報告した `finding` を `run()` が返す
+    #[test]
+    fn run_returns_reported_findings() {
+        // (src, 期待値(件数))
+        let (src, want_message, want_count) = ("fn m() { Command::new(x); }", "Command::new", 1);
+        let file = syn::parse_file(src).unwrap();
+        let aliases = Aliases::build(&file);
+        let source = Source::new("build.rs".to_string(), src.to_string());
+        let checks: &[&dyn Check] = &[&Dummy];
+
+        let findings = run(&file, &source, &aliases, checks);
+
+        assert_eq!(findings.len(), want_count);
+        assert_eq!(findings[0].message, want_message);
+        assert_eq!(findings[0].site.as_ref().unwrap().snippet, src);
+    }
+
+    /// 空の build script では `finding` が0件になる
+    #[test]
+    fn judge_empty_build_script() {
+        // (src, 期待値(件数))
+        let (src, want_count) = ("fn main() {}", 0);
+        let file = syn::parse_file(src).unwrap();
+        let aliases = Aliases::build(&file);
+        let source = Source::new("build.rs".to_string(), src.to_string());
+        let findings = judge(&file, &source, &aliases);
+
+        assert_eq!(findings.len(), want_count);
     }
 }
