@@ -1,3 +1,5 @@
+pub mod net;
+
 use proc_macro2::Span;
 use syn::visit::Visit;
 
@@ -9,6 +11,9 @@ use crate::{
     },
     source::{Location, Source},
 };
+
+/// ルールの一覧
+const CHECKS: &[&dyn Check] = &[&net::Net];
 
 /// `finding` の分類，出力用に "set-executable" 等の文字列へ変換する
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -247,9 +252,6 @@ pub trait Check {
     fn extern_crate(&self, cx: &mut Context, item: &syn::ItemExternCrate) {}
     fn macro_call(&self, cx: &mut Context, mac: &syn::Macro) {}
 }
-
-/// ルールの一覧
-const CHECKS: &[&dyn Check] = &[];
 
 /// 構文木を巡回し発見したものを `PathRef` に変換して，各ルールのフックに通知する
 struct Visitor<'a> {
