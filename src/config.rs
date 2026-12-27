@@ -38,12 +38,12 @@ pub mod net {
     use super::ModulePath;
 
     /// 使用 (`use` を含む) を finding にするモジュール (`std::net`，`std::os::unix::net`)
-    pub const MODULES: &[ModulePath] = &[]; // TODO: #18
+    pub const MODULES: &[ModulePath] = &[&["std", "net"], &["std", "os", "unix", "net"]];
 
     /// 既知の HTTP クレート (`reqwest`，`ureq`，`curl`，`hyper`，`attohttpc`，`minreq` など)．
-    ///
-    /// コード上の名前で書き，`-` は `_` に正規化しておく．build-dependency のパッケージ名とも，`-` を `_` に正規化して照合する．
-    pub const HTTP_CRATES: &[&str] = &[]; // TODO: #18
+    /// - コード上の名前で記載し，`-` は `_` に正規化しておく．build-dependency のパッケージ名とも，`-` を `_` に正規化して照合する．
+    pub const HTTP_CRATES: &[&str] =
+        &["reqwest", "ureq", "curl", "hyper", "attohttpc", "minreq", "isahc", "surf", "http_req"];
 }
 
 /// `set-executable`: 実行権限の付与 (#19)
