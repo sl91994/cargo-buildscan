@@ -1,15 +1,15 @@
 use proc_macro2::LineColumn;
 
-/// 読み込んだ 1 ファイルを表す構造体
+/// 読み込んだ1ファイルを表す構造体
 #[derive(Debug)]
 pub struct Source {
     /// パッケージルートからの相対パス (区切り文字は `/`)
     pub path: String,
-    /// ファイルの内容．先頭の BOM は除いておく
+    /// ファイルの内容．先頭のBOMは除いておく
     pub text: String,
 }
 
-/// finding の位置 (いずれも 1 始まり)
+/// `finding` の位置 (いずれも1始まり)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Location {
     pub line: usize,
@@ -20,7 +20,7 @@ pub struct Location {
 impl Source {
     /// 先頭 BOM を除く
     pub fn new(path: String, mut text: String) -> Self {
-        // rustc / syn と同様，先頭の BOM を 1 つだけ除く
+        // rustc / syn と同様，先頭のBOMを1つだけ除く
         if text.starts_with('\u{feff}') {
             text.drain(..'\u{feff}'.len_utf8());
         }
@@ -28,16 +28,16 @@ impl Source {
         Self { path, text }
     }
 
-    /// span から finding の位置を求める．
-    /// span は `self.text` を解析したものに限る
+    /// `span` から `finding` の位置を求める．
+    /// `span` は `self.text` を解析したものに限る
     pub fn location(&self, span: proc_macro2::Span) -> Location {
         let LineColumn { line, column } = span.start();
 
-        // line が 1 始まり，column は 0 始まりの文字数なため，1 始まりに合わせる
+        // line が1始まり，column は0始まりの文字数なため，1始まりに合わせる
         Location { line, column: column + 1 }
     }
 
-    /// 指定した 1 始まりの行番号に対応する行のテキストを返す
+    /// 指定した1始まりの行番号に対応する行のテキストを返す
     pub fn line_text(&self, line: usize) -> Option<&str> {
         self.text.lines().nth(line.checked_sub(1)?)
     }
@@ -77,7 +77,7 @@ pub(crate) mod tests {
 
     #[test]
     fn column_counts_chars_not_bytes() {
-        // 日本語は 3 文字 (9 バイト)．バイト数で数えると Command の列は 22 になる
+        // 日本語は3文字 (9バイト)．バイト数で数えると `Command` の列は22になる
         let src = source("let s = \"日本語\"; Command::new();");
 
         assert_eq!(src.location(span_of(&src, "Command")), Location { line: 1, column: 16 });
@@ -101,7 +101,7 @@ pub(crate) mod tests {
         // BOM を列に数えない
         assert_eq!(src.location(span_of(&src, "a")), Location { line: 1, column: 4 });
         assert_eq!(src.location(span_of(&src, "b")), Location { line: 2, column: 4 });
-        // スニペットに BOM と \r を含まない
+        // スニペットにBOMと \r を含まない
         assert_eq!(src.line_text(1), Some("fn a() {}"));
         assert_eq!(src.line_text(2), Some("fn b() {}"));
     }
