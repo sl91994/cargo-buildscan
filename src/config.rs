@@ -14,30 +14,29 @@ pub type ModulePath = &'static [&'static str];
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 /// 出力するスニペットの最大長 (文字数)．文字境界で切り詰める．
-///
-/// TODO: #34 で値を確定する．
+/// - TODO: #34 で値を確定する．
 pub const MAX_SNIPPET_CHARS: usize = 200;
 
-/// `unanalyzable`: 解析しない入力 (#12)
+/// `unanalyzable`: 解析しない入力
 pub mod unanalyzable {
     use super::ModulePath;
 
     /// 読み込まずに `unanalyzable` にするマクロ
     pub const INCLUDE_MACROS: &[&str] = &["include", "include_str", "include_bytes"];
 
-    /// そのモジュール自体からのグロブインポートを `unanalyzable` にするモジュール (`std`)
+    /// そのモジュール自体からのグロブインポートを `unanalyzable` にするモジュール
     pub const GLOB_FORBIDDEN_MODULES: &[ModulePath] = &[&["std"]];
 
-    /// そのモジュールと配下からのグロブインポートを `unanalyzable` にするモジュール (`std::process`，`std::fs`，`std::env`，`std::os`)
+    /// そのモジュールと配下からのグロブインポートを `unanalyzable` にするモジュール
     pub const GLOB_FORBIDDEN_PREFIXES: &[ModulePath] =
         &[&["std", "process"], &["std", "fs"], &["std", "env"], &["std", "os"]];
 }
 
-/// `net`: ネットワークの使用 (#18)
+/// `net`: ネットワークの使用
 pub mod net {
     use super::ModulePath;
 
-    /// 使用 (`use` を含む) を finding にするモジュール (`std::net`，`std::os::unix::net`)
+    /// 使用 (`use` を含む) を `finding` にするモジュール
     pub const MODULES: &[ModulePath] = &[&["std", "net"], &["std", "os", "unix", "net"]];
 
     /// 既知の HTTP クレート (`reqwest`，`ureq`，`curl`，`hyper`，`attohttpc`，`minreq` など)．
@@ -46,10 +45,10 @@ pub mod net {
         &["reqwest", "ureq", "curl", "hyper", "attohttpc", "minreq", "isahc", "surf", "http_req"];
 }
 
-/// `set-executable`: 実行権限の付与 (#19)
+/// `set-executable`: 実行権限の付与
 pub mod set_executable {
-    /// 名前だけで照合する関数・メソッド・パスの末尾 (`set_mode`，`from_mode`，`set_permissions`)
-    pub const NAMES: &[&str] = &[]; // TODO: #19
+    /// 名前だけで照合する関数・メソッド・パスの末尾
+    pub const NAMES: &[&str] = &["set_mode", "from_mode", "set_permissions"];
 }
 
 /// `spawn`: プロセス起動 (#22)

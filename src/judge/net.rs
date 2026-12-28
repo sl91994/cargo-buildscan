@@ -92,6 +92,7 @@ mod tests {
         let findings = run(&file, &source, &aliases, checks);
 
         for finding in findings {
+            assert_eq!(finding.rule, Rule::Net, "{src}");
             let column = finding.site.unwrap().location.column;
             let message = finding.message;
             result.push((column, message));
