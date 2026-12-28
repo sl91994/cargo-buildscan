@@ -1,4 +1,5 @@
 pub mod net;
+pub mod set_executable;
 
 use proc_macro2::Span;
 use syn::visit::Visit;
@@ -13,7 +14,7 @@ use crate::{
 };
 
 /// ルールの一覧
-const CHECKS: &[&dyn Check] = &[&net::Net];
+const CHECKS: &[&dyn Check] = &[&net::Net, &set_executable::SetExecutable];
 
 /// `finding` の分類，出力用に "set-executable" 等の文字列へ変換する
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
