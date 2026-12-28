@@ -29,6 +29,7 @@ v0.1 では以下を扱いません．
 - `set-executable` は名前だけで照合するため，`set_mode`，`from_mode`，`set_permissions` がコードに現れない実行権限の付与は報告しません．アーカイブの展開 (`tar`，`zip` など．記録された権限をライブラリの内部で設定する)，`fs::copy` (コピー元の権限を引き継ぐ)，`libc::chmod` などが該当します．
 - マクロの中身は解析しません (`println!("{:?}", Command::new("sh").spawn())` は報告されない)．例外は `fs-write` の書き込み先の式に含まれるマクロで，文字列リテラルだけを拾います (§3.5)．
 - 値の流れを追いません．変数経由の書き込み先 (`let p = "/tmp/x"; fs::write(p, ..)`) は報告しません．
+- 相対パスへの書き込み (`fs::write("src/generated.rs", ..)`) は，`..` を含まなければ報告しません．build script はパッケージルートで実行されるため `OUT_DIR` の外 (パッケージのソース内) に書き込みますが，危険なリテラル (§3.5) に該当しません．
 - `type` エイリアス (`type C = std::process::Command;`) は追跡しません．
 - `use` の別名は，連鎖をたどる回数と1つの名前に対する候補の数に上限があり，超えた分は照合しません (§3.2)．
 - build-dependency のライブラリ側に悪性ロジックを置かれると検出できません．
@@ -69,7 +70,7 @@ syn は名前解決をしないため，次のように近似します．
 | `fs-write`       | `env::temp_dir`，`env::home_dir` の使用．書き込み系の関数の書き込み先が危険なリテラル (§3.5) を含むこと．書き込み系の関数の呼び出し以外の形での出現                                                                                                   |
 | `unanalyzable`   | §3.4 の入力                                                                                                                                                                                                                                           |
 
-- **書き込み系の関数**: `fs::write`，`File::create`，`fs::copy` (書き込み先は第 2 引数)，`fs::rename` (両方の引数)，`fs::create_dir` / `create_dir_all`，`fs::remove_file` / `remove_dir` / `remove_dir_all`．
+- **書き込み系の関数**: `fs::write`，`File::create` / `create_new`，`fs::copy` (書き込み先は第 2 引数)，`fs::rename` (両方の引数)，`fs::create_dir` / `create_dir_all`，`fs::remove_file` / `remove_dir` / `remove_dir_all`．
 - `env::temp_dir` / `env::home_dir` は，書き込みに使うかどうかによらず報告します．build script の書き込み先は `OUT_DIR` であるべきで，正当な build script ではまれなうえ，変数を経由した書き込み (`let p = env::temp_dir().join("x"); fs::write(&p, ..)`) を値の追跡なしで捉えられるためです．
 - build-dependency の HTTP クレートをメタデータで判定するのは，`Cargo.toml` の改名 (`r = { package = "reqwest" }`) でコード上の名前を変えられるためです．
 - 監視対象の名前，HTTP クレート，書き込み系の関数，危険なリテラル，グロブを禁じるモジュールの一覧は `config.rs` の 1 か所にまとめます．

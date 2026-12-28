@@ -1,3 +1,4 @@
+pub mod fs_write;
 pub mod net;
 pub mod set_executable;
 pub mod spawn;
@@ -15,7 +16,8 @@ use crate::{
 };
 
 /// ルールの一覧
-const CHECKS: &[&dyn Check] = &[&net::Net, &set_executable::SetExecutable, &spawn::Spawn];
+const CHECKS: &[&dyn Check] =
+    &[&net::Net, &set_executable::SetExecutable, &spawn::Spawn, &fs_write::FsWrite];
 
 /// `finding` の分類，出力用に "set-executable" 等の文字列へ変換する
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -149,6 +151,11 @@ impl PathRef {
         self.candidates
             .iter()
             .any(|candidate| candidate.last().is_some_and(|name| names.contains(&name.as_str())))
+    }
+
+    /// 関数・型: いずれかの候補の末尾が `suffixes` のどれかに一致
+    pub fn ends_with_any(&self, suffixes: &[PathSuffix]) -> bool {
+        suffixes.iter().any(|suffix| self.ends_with(suffix))
     }
 }
 

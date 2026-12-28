@@ -72,27 +72,38 @@ pub mod spawn {
         &[&["OsString", "from"], &["PathBuf", "from"], &["String", "from"], &["Some"], &["Ok"]];
 }
 
-/// `fs-write`: `OUT_DIR` 外への書き込み・削除・リネーム (#23)
+/// `fs-write`: `OUT_DIR` 外への書き込み・削除・リネーム
 pub mod fs_write {
     use super::PathSuffix;
 
-    /// 書き込みに使うかどうかによらず，使用を finding にする関数 (`env::temp_dir`，`env::home_dir`)
-    pub const OUTSIDE_DIR_FNS: &[PathSuffix] = &[]; // TODO: #23
+    /// 書き込みに使うかどうかによらず，使用を `finding` にする関数
+    pub const OUTSIDE_DIR_FNS: &[PathSuffix] = &[&["env", "temp_dir"], &["env", "home_dir"]];
 
     /// 書き込み・削除・リネームを行う関数と，書き込み先を検査する引数の位置
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct WriteFn {
         pub path: PathSuffix,
-        /// 0 始まりの引数の位置 (`fs::copy` は書き込み先の `[1]`，`fs::rename` は `[0, 1]`)
+        /// 0始まりの引数の位置 (`fs::copy` は書き込み先の `[1]`，`fs::rename` は `[0, 1]`)
         pub targets: &'static [usize],
     }
 
     /// 書き込み先を検査する関数 (`fs::write`，`File::create`，`fs::copy`，`fs::rename`，`remove_*`，`create_dir*`)
-    pub const WRITE_FNS: &[WriteFn] = &[]; // TODO: #23
+    pub const WRITE_FNS: &[WriteFn] = &[
+        WriteFn { path: &["fs", "write"], targets: &[0] },
+        WriteFn { path: &["File", "create"], targets: &[0] },
+        WriteFn { path: &["File", "create_new"], targets: &[0] },
+        WriteFn { path: &["fs", "create_dir"], targets: &[0] },
+        WriteFn { path: &["fs", "create_dir_all"], targets: &[0] },
+        WriteFn { path: &["fs", "remove_file"], targets: &[0] },
+        WriteFn { path: &["fs", "remove_dir"], targets: &[0] },
+        WriteFn { path: &["fs", "remove_dir_all"], targets: &[0] },
+        WriteFn { path: &["fs", "copy"], targets: &[1] }, // コピー元は見ない
+        WriteFn { path: &["fs", "rename"], targets: &[0, 1] }, // 移動元も消える
+    ];
 
-    /// 書き込み先の危険なリテラルの接頭辞 (`/`，`\`，`~`)．ドライブ文字 (`C:`) は別に判定する
-    pub const DANGEROUS_PREFIXES: &[&str] = &[]; // TODO: #23
+    /// 書き込み先の危険なリテラルの接頭辞．ドライブ文字 (`C:`) は別に判定する
+    pub const DANGEROUS_PREFIXES: &[&str] = &["/", "\\", "~"];
 
-    /// 含むと書き込み先の危険なリテラルとする部分文字列 (`..`)
-    pub const DANGEROUS_SUBSTRINGS: &[&str] = &[]; // TODO: #23
+    /// 含むと書き込み先の危険なリテラルとする部分文字列
+    pub const DANGEROUS_SUBSTRINGS: &[&str] = &[".."];
 }

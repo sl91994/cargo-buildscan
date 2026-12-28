@@ -1,9 +1,6 @@
 use crate::{
-    config::{
-        PathSuffix,
-        spawn::{
-            ALLOWED_PROGRAM_ENVS, ALLOWED_PROGRAM_LITERALS, ENV_READ_FNS, FNS, PASSTHROUGH_FNS,
-        },
+    config::spawn::{
+        ALLOWED_PROGRAM_ENVS, ALLOWED_PROGRAM_LITERALS, ENV_READ_FNS, FNS, PASSTHROUGH_FNS,
     },
     judge::{Check, Context, PathPos, PathRef, Rule},
 };
@@ -14,7 +11,7 @@ impl Check for Spawn {
     /// `PathPos::Value` で `FNS` に一致すれば報告する
     fn path(&self, cx: &mut Context, path: &PathRef, pos: PathPos) {
         if pos == PathPos::Value {
-            let matched_fns = matches_any(path, FNS);
+            let matched_fns = path.ends_with_any(FNS);
             if matched_fns {
                 let message = format!("{} (used as a value)", path.display);
                 cx.report(Rule::Spawn, path.span, message);
@@ -23,7 +20,7 @@ impl Check for Spawn {
     }
     /// `FNS` に一致すれば第1引数を `is_allowed_program()` で検査し，許可できなければ報告する
     fn call(&self, cx: &mut Context, callee: &PathRef, call: &syn::ExprCall) {
-        if !matches_any(callee, FNS) {
+        if !callee.ends_with_any(FNS) {
             return; // 監視対象ではない
         }
 
@@ -70,7 +67,7 @@ fn is_allowed_program(expr: &syn::Expr, cx: &Context) -> bool {
         syn::Expr::Path(expr_path) => {
             // PASSTHROUGH_FNS に一致する (変数は不一致)
             let path = cx.path_ref(expr_path.qself.as_ref(), &expr_path.path);
-            matches_any(&path, PASSTHROUGH_FNS)
+            path.ends_with_any(PASSTHROUGH_FNS)
         }
         _ => false, // 不明な形は許可せず報告する
     }
@@ -84,14 +81,14 @@ fn is_allowed_call(call: &syn::ExprCall, cx: &Context) -> bool {
     let callee = cx.path_ref(func.qself.as_ref(), &func.path);
 
     // 環境変数の読み取り: 引数が1つで，許可された名前の関数とリテラルか
-    if matches_any(&callee, ENV_READ_FNS) {
+    if callee.ends_with_any(ENV_READ_FNS) {
         return call.args.len() == 1
             && str_literal(&call.args[0])
                 .is_some_and(|name| ALLOWED_PROGRAM_ENVS.contains(&name.as_str()));
     }
 
     // 引数をそのまま包む関数: 全ての引数が許可されるか．それ以外の関数は不許可
-    matches_any(&callee, PASSTHROUGH_FNS) && call.args.iter().all(|arg| is_allowed_program(arg, cx))
+    callee.ends_with_any(PASSTHROUGH_FNS) && call.args.iter().all(|arg| is_allowed_program(arg, cx))
 }
 
 /// 式が文字列リテラルなら，その値を返す (`"git"` -> `Some("git")`)
@@ -100,11 +97,6 @@ fn str_literal(expr: &syn::Expr) -> Option<String> {
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit_str), .. }) => Some(lit_str.value()),
         _ => None,
     }
-}
-
-/// いずれかの `suffixes` にパスの末尾が一致するか
-fn matches_any(path: &PathRef, suffixes: &[PathSuffix]) -> bool {
-    suffixes.iter().any(|suffix| path.ends_with(suffix))
 }
 
 #[cfg(test)]
