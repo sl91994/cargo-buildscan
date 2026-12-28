@@ -26,6 +26,7 @@ v0.1 では以下を扱いません．
 ### 2.1 既知の限界
 
 - 拒否リストにない操作は報告しません．ファイルの読み取り，環境変数の読み取り，`OpenOptions` による書き込み，リンク作成，FFI，外部プログラムを指定する引数 (`cc::Build::compiler`，`cargo:rustc-link-arg` など) が該当します．
+- `set-executable` は名前だけで照合するため，`set_mode`，`from_mode`，`set_permissions` がコードに現れない実行権限の付与は報告しません．アーカイブの展開 (`tar`，`zip` など．記録された権限をライブラリの内部で設定する)，`fs::copy` (コピー元の権限を引き継ぐ)，`libc::chmod` などが該当します．
 - マクロの中身は解析しません (`println!("{:?}", Command::new("sh").spawn())` は報告されない)．例外は `fs-write` の書き込み先の式に含まれるマクロで，文字列リテラルだけを拾います (§3.5)．
 - 値の流れを追いません．変数経由の書き込み先 (`let p = "/tmp/x"; fs::write(p, ..)`) は報告しません．
 - `type` エイリアス (`type C = std::process::Command;`) は追跡しません．

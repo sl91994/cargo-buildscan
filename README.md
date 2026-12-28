@@ -113,6 +113,7 @@ cargo-buildscan: 47 build scripts, 44 recognized, 3 reported, 0 errors
 v0.1 は拒否リスト方式であり，攻撃者は本ツールのルールを知りえます．以下は報告されません．
 
 - 拒否リストにない操作．ファイルや環境変数の読み取り，`OpenOptions` による書き込み，リンク作成，FFI，外部プログラムを指定する引数 (`cc::Build::compiler`，`cargo:rustc-link-arg` など)．
+- `set_mode` などの名前がコードに現れない実行権限の付与．アーカイブの展開 (`tar`，`zip` など)，`fs::copy` による権限の引き継ぎ，`libc::chmod` など．
 - マクロの中の操作 (`println!("{:?}", Command::new("sh").spawn())` など)．
 - 変数を経由した書き込み先 (`let p = "/tmp/x"; fs::write(p, ..)`)，`type` エイリアスを経由した名前，上限を超えて重ねた `use` の別名．
 - build-dependency のライブラリ側や，外部ファイル (C ソース，ビルドスクリプト) に置かれた悪性処理．
