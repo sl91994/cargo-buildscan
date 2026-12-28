@@ -1,13 +1,11 @@
 //! 監視対象の名前，HTTP クレート，危険なリテラル，解析しない入力の一覧
 
 /// パスの末尾のセグメント列．正規化後のパスと末尾で照合する．
-///
-/// 例: `&["Command", "new"]` は `std::process::Command::new` や `C::new` (`use ... Command as C;`) に一致する．
+/// - 例: `&["Command", "new"]` は `std::process::Command::new` や `C::new` (`use ... Command as C;`) に一致する．
 pub type PathSuffix = &'static [&'static str];
 
 /// モジュールのパス．パスの先頭で照合する
-///
-/// 例: `&["std", "net"]` は `std::net::TcpStream` や `use std::net::*;` に一致する．
+/// - 例: `&["std", "net"]` は `std::net::TcpStream` や `use std::net::*;` に一致する．
 pub type ModulePath = &'static [&'static str];
 
 /// 読み込む 1 ファイルのサイズ上限．超えるものは `unanalyzable`
@@ -51,26 +49,27 @@ pub mod set_executable {
     pub const NAMES: &[&str] = &["set_mode", "from_mode", "set_permissions"];
 }
 
-/// `spawn`: プロセス起動 (#22)
+/// `spawn`: プロセス起動
 pub mod spawn {
     use super::PathSuffix;
 
-    /// プロセス起動として検査する関数 (`Command::new`)．第 1 引数が program
-    pub const FNS: &[PathSuffix] = &[]; // TODO: #22
+    /// プロセス起動として検査する関数 (`Command::new`)．第1引数が program
+    pub const FNS: &[PathSuffix] = &[&["Command", "new"]];
 
-    /// program の式で許可する環境変数を読む関数 (`env::var`，`env::var_os`)．第 1 引数が名前
-    pub const ENV_READ_FNS: &[PathSuffix] = &[]; // TODO: #22
+    /// program の式で許可する環境変数を読む関数．第1引数が名前
+    pub const ENV_READ_FNS: &[PathSuffix] = &[&["env", "var"], &["env", "var_os"]];
 
-    /// program の式で許可する環境変数 (`RUSTC`，`RUSTC_WRAPPER`，`RUSTC_WORKSPACE_WRAPPER`)
-    pub const ALLOWED_PROGRAM_ENVS: &[&str] = &[]; // TODO: #22
+    /// program の式で許可する環境変数
+    pub const ALLOWED_PROGRAM_ENVS: &[&str] =
+        &["RUSTC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER"];
 
-    /// program の式で許可するリテラル (`"rustc"`)
-    pub const ALLOWED_PROGRAM_LITERALS: &[&str] = &[]; // TODO: #22
+    /// program の式で許可するリテラル
+    pub const ALLOWED_PROGRAM_LITERALS: &[&str] = &["rustc"];
 
-    /// 引数を同じ規則で検査する関数 (`OsString::from`，`PathBuf::from`，`String::from`，`Some`，`Ok`)
-    ///
-    /// ここにない関数呼び出しを program の式に含めば finding になる．
-    pub const PASSTHROUGH_FNS: &[PathSuffix] = &[]; // TODO: #22
+    /// 引数を同じ規則で検査する関数
+    /// ここにない関数呼び出しを program の式に含めば `finding` になる．
+    pub const PASSTHROUGH_FNS: &[PathSuffix] =
+        &[&["OsString", "from"], &["PathBuf", "from"], &["String", "from"], &["Some"], &["Ok"]];
 }
 
 /// `fs-write`: `OUT_DIR` 外への書き込み・削除・リネーム (#23)
