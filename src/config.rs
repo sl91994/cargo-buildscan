@@ -1,5 +1,7 @@
 //! 監視対象の名前，HTTP クレート，危険なリテラル，解析しない入力の一覧
 
+use std::ops::RangeInclusive;
+
 /// パスの末尾のセグメント列．正規化後のパスと末尾で照合する．
 /// - 例: `&["Command", "new"]` は `std::process::Command::new` や `C::new` (`use ... Command as C;`) に一致する．
 pub type PathSuffix = &'static [&'static str];
@@ -12,8 +14,17 @@ pub type ModulePath = &'static [&'static str];
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 /// 出力するスニペットの最大長 (文字数)．文字境界で切り詰める．
-/// - TODO: #34 で値を確定する．
 pub const MAX_SNIPPET_CHARS: usize = 200;
+
+/// 制御文字 (`char::is_control()`) 以外にエスケープする文字
+pub const ESCAPED_CHARS: &[RangeInclusive<char>] = &[
+    '\u{061C}'..='\u{061C}',   // 双方向制御 (アラビア文字用)
+    '\u{200B}'..='\u{200F}',   // ゼロ幅文字，双方向制御
+    '\u{2028}'..='\u{202E}',   // 行・段落の区切り，双方向制御
+    '\u{2060}'..='\u{206F}',   // 見えない文字，双方向制御
+    '\u{FEFF}'..='\u{FEFF}',   // BOM (ゼロ幅)
+    '\u{E0000}'..='\u{E007F}', // タグ文字 (見えない ASCII)
+];
 
 /// `unanalyzable`: 解析しない入力
 pub mod unanalyzable {
