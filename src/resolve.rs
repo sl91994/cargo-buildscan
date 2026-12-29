@@ -7,6 +7,7 @@ use crate::{cli::ScanOpts, error::Result};
 /// - `cargo metadata --format-version 1 --all-features` を `--filter-platform` 無しで実行
 pub fn run(opts: &ScanOpts) -> Result<Metadata> {
     let mut cmd = MetadataCommand::new();
+    cmd.env("CARGO_TERM_COLOR", "never"); // 着色無しの出力に設定 (エスケープ処理により壊れるため)
 
     if let Some(path) = &opts.manifest_path {
         cmd.manifest_path(path);
