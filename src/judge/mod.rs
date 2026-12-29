@@ -67,6 +67,17 @@ pub enum Severity {
     Low,
 }
 
+impl Severity {
+    /// 出力に使う表記 (`"HIGH"` 等)
+    pub fn label(self) -> &'static str {
+        match self {
+            Severity::High => "HIGH",
+            Severity::Medium => "MEDIUM",
+            Severity::Low => "LOW",
+        }
+    }
+}
+
 /// finding の位置と，その行のスニペット (ソースコード)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Site {
