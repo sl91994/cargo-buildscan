@@ -28,3 +28,6 @@ pub mod load;
 
 #[doc(hidden)]
 pub mod names;
+
+#[doc(hidden)]
+pub mod scan;
