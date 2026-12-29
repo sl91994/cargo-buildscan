@@ -12,8 +12,6 @@ pub enum Error {
     Usage(String),
     /// `cargo metadata` の起動，実行，出力の解釈失敗
     Metadata(cargo_metadata::Error),
-    /// TODO: 未実装の機能．スキャンのパイプライン (#31) の実装時に削除します．
-    Unimplemented(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -25,7 +23,6 @@ impl fmt::Display for Error {
                 write!(f, "cargo metadata failed:\n{}", stderr.trim_end())
             }
             Error::Metadata(err) => write!(f, "{err}"),
-            Error::Unimplemented(what) => write!(f, "{what} is not implemented yet"),
         }
     }
 }
