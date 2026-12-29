@@ -31,3 +31,6 @@ pub mod names;
 
 #[doc(hidden)]
 pub mod scan;
+
+#[doc(hidden)]
+pub mod report;
