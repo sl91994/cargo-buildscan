@@ -1,7 +1,10 @@
+use std::{panic, thread};
+
 use cargo_metadata::{Metadata, camino::Utf8PathBuf};
 
 use crate::{
     cli::ScanOpts,
+    config::ANALYSIS_STACK_BYTES,
     error::Result,
     judge::{self, Finding, Rule, Severity, net},
     load::{self, Loaded},
@@ -142,8 +145,10 @@ fn analyze(loaded: Loaded) -> Vec<Finding> {
 
 /// テキストから `finding` を求める
 pub fn analyze_source(source: Source) -> Vec<Finding> {
-    let loaded = load::parse(source);
-    analyze(loaded)
+    with_large_stack(|| {
+        let loaded = load::parse(source);
+        analyze(loaded)
+    })
 }
 
 /// build script 1つを解析する．読み込みに失敗しても `Outcome::Error` にして返す
@@ -185,10 +190,26 @@ pub fn scan_metadata(meta: &Metadata) -> ScanResult {
     ScanResult { scripts, proc_macros }
 }
 
+/// 大きいスタックサイズ (`ANALYSIS_STACK_BYTES`) を持つスレッドで `f` を実行し，その結果を返す
+/// - スタックを使い切ると，プロセス全体が abort するため
+fn with_large_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    thread::scope(|scope| {
+        let handle = thread::Builder::new()
+            .stack_size(ANALYSIS_STACK_BYTES)
+            .spawn_scoped(scope, f)
+            .expect("failed to spawn analysis thread");
+
+        match handle.join() {
+            Ok(val) => val,
+            Err(payload) => panic::resume_unwind(payload),
+        }
+    })
+}
+
 /// `cargo metadata` を実行してスキャンする．`Err` はツール自体の失敗だけ
 pub fn scan(opts: &ScanOpts) -> Result<ScanResult> {
     let meta = resolve::run(opts)?;
-    Ok(scan_metadata(&meta))
+    Ok(with_large_stack(|| scan_metadata(&meta)))
 }
 
 #[cfg(test)]
@@ -259,6 +280,27 @@ mod tests {
         for (src, want) in cases {
             let got = analyze_source(Source::new("build.rs".into(), src.to_string()));
             assert_eq!(keys(&got), *want, "{src}");
+        }
+    }
+
+    /// 深い入れ子でも abort せず，上限を超えたものは `unanalyzable` になること
+    #[test]
+    fn deep_nesting_does_not_overflow() {
+        let cases: Vec<(String, &[(&str, usize)])> = vec![
+            (format!("fn main() {{ let _ = {}1{}; }}", "(".repeat(5000), ")".repeat(5000)), &[]),
+            (format!("#[cfg(any())] use a{};", "::a".repeat(20000)), &[("unanalyzable", 1)]),
+            (format!("fn main() {{ {}1{}; }}", "f(".repeat(128), ")".repeat(128)), &[]),
+            (
+                format!("fn main() {{ {}1{}; }}", "f(".repeat(129), ")".repeat(129)),
+                &[("unanalyzable", 1)],
+            ),
+            (format!("use a {};", "::a".repeat(32)), &[]),
+            (format!("use a {};", "::a".repeat(33)), &[("unanalyzable", 1)]),
+        ];
+
+        for (i, (src, want)) in cases.into_iter().enumerate() {
+            let got = analyze_source(Source::new("build.rs".into(), src.to_string()));
+            assert_eq!(keys(&got), *want, "{i}");
         }
     }
 

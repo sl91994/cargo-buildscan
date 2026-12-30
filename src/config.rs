@@ -10,11 +10,14 @@ pub type PathSuffix = &'static [&'static str];
 /// - 例: `&["std", "net"]` は `std::net::TcpStream` や `use std::net::*;` に一致する．
 pub type ModulePath = &'static [&'static str];
 
-/// 読み込む 1 ファイルのサイズ上限．超えるものは `unanalyzable`
-pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// 読み込む1ファイルのサイズ上限
+pub const MAX_FILE_BYTES: u64 = 256 * 1024; // 256 KiB
 
 /// 出力するスニペットの最大長 (文字数)．文字境界で切り詰める．
 pub const MAX_SNIPPET_CHARS: usize = 200;
+
+/// 解析用スレッドのスタックの大きさ (予約のみで，使用分しか消費しない)
+pub const ANALYSIS_STACK_BYTES: usize = 1024 * 1024 * 1024;
 
 /// 制御文字 (`char::is_control()`) 以外にエスケープする文字
 pub const ESCAPED_CHARS: &[RangeInclusive<char>] = &[
@@ -29,6 +32,12 @@ pub const ESCAPED_CHARS: &[RangeInclusive<char>] = &[
 /// `unanalyzable`: 解析しない入力
 pub mod unanalyzable {
     use super::ModulePath;
+
+    /// `use` のパスの段数の上限
+    pub const MAX_USE_DEPTH: usize = 32;
+
+    /// 関数呼び出しの入れ子の上限
+    pub const MAX_CALL_DEPTH: usize = 128;
 
     /// 読み込まずに `unanalyzable` にするマクロ
     pub const INCLUDE_MACROS: &[&str] = &["include", "include_str", "include_bytes"];

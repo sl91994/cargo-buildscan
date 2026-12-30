@@ -19,12 +19,11 @@ use crate::{
 pub enum Loaded {
     /// 構文解析できた場合
     Parsed { source: Source, file: syn::File, findings: Vec<Finding> },
-    /// これ以上解析できない場合 (サイズ超過，UTF-8でない，構文エラー)
+    /// これ以上解析できない場合 (サイズ超過，UTF-8でない，構文エラー, 深すぎる入れ子)
     Unanalyzable(Finding),
 }
 
-/// ファイルを読み込んで parse する．
-/// I/O エラーは呼び出し側 (#31) で status error にする
+/// ファイルを読み込んで `parse()` する
 pub fn load(script: &BuildScript) -> io::Result<Loaded> {
     let mut buf: Vec<u8> = Vec::new();
     File::open(&script.src_path)?.take(config::MAX_FILE_BYTES + 1).read_to_end(&mut buf)?;
@@ -67,7 +66,16 @@ pub fn parse(source: Source) -> Loaded {
         }
     };
 
-    // パース結果を渡して，visitor から findings を受け取る
+    // 解析ができないサイズの入れ子が存在するかチェックする
+    let mut limits = Limits::default();
+    limits.visit_file(&parsed);
+
+    // 入れ子が解析できない場合は，Unanalyzable で返す
+    if let Some((span, message)) = limits.exceeded {
+        return Loaded::Unanalyzable(Finding::at(Rule::Unanalyzable, &source, span, message));
+    }
+
+    // パース結果を渡して，visitor から `findings` を受け取る
     let mut v = ExternalInputs { source: &source, findings: Vec::new() };
     v.visit_file(&parsed);
     let findings = v.findings;
@@ -214,6 +222,60 @@ impl<'ast> syn::visit::Visit<'ast> for ExternalInputs<'_> {
     }
 }
 
+/// 解析を続けられない大きさの入れ子を探す visitor
+#[derive(Default)]
+struct Limits {
+    /// 今いる位置の呼び出しの深さ
+    call_depth: usize,
+    /// 最初に上限を超えた位置と `message`
+    exceeded: Option<(proc_macro2::Span, String)>,
+}
+
+impl<'ast> Visit<'ast> for Limits {
+    fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
+        if use_too_deep(&item.tree, unanalyzable::MAX_USE_DEPTH) {
+            self.exceeded.get_or_insert((
+                item.use_token.span,
+                "use path is too deep (not analyzed)".to_string(),
+            ));
+        }
+    }
+
+    fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
+        self.call_depth += 1;
+
+        // 上限 (MAX_CALL_DEPTH) 以下なら中へ進む
+        if unanalyzable::MAX_CALL_DEPTH >= self.call_depth {
+            syn::visit::visit_expr_call(self, call);
+        } else {
+            // 上限を超過した場合は，exceeded に記録し，中へは進まない
+            self.exceeded.get_or_insert((
+                call.paren_token.span.open(),
+                "calls are nested too deeply (not analyzed)".to_string(),
+            ));
+        }
+
+        self.call_depth -= 1;
+    }
+}
+
+/// `use` の段数が `left` を超えるか (`Path` で1段減らし，`Group` は減らさず各要素を調べる)
+fn use_too_deep(tree: &syn::UseTree, left: usize) -> bool {
+    match &tree {
+        syn::UseTree::Path(use_path) => {
+            if left == 0 {
+                true
+            } else {
+                use_too_deep(&use_path.tree, left - 1)
+            }
+        }
+        syn::UseTree::Group(use_group) => {
+            use_group.items.iter().any(|use_tree| use_too_deep(use_tree, left))
+        }
+        _ => false, // 末端なので false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -250,7 +312,7 @@ mod tests {
     }
 
     /// finding の行と列．位置無しなら None
-    fn loc(f: &Finding) -> Option<(usize, usize)> {
+    fn location(f: &Finding) -> Option<(usize, usize)> {
         f.site.as_ref().map(|s| (s.location.line, s.location.column))
     }
 
@@ -333,14 +395,14 @@ mod tests {
                 .iter()
                 .enumerate()
                 .map(|(i, f)| {
-                    let loc = loc(f).expect("finding without location");
+                    let location = location(f).expect("finding without location");
                     let msg = f.message.as_str();
                     // 期待 message で前方一致すれば期待値に揃える (一致しなければ実際の値のまま diff に出る)
                     let msg = match expected.get(i) {
                         Some(&(_, exp)) if msg.starts_with(exp) => exp,
                         _ => msg,
                     };
-                    ((loc.0, loc.1), msg)
+                    ((location.0, location.1), msg)
                 })
                 .collect();
 
@@ -359,7 +421,7 @@ mod tests {
             let finding = unanalyzable_of(text);
             assert!(finding.rule == Rule::Unanalyzable, "input: {text}, finding: {finding:?}");
 
-            let pos = loc(&finding).expect("finding without location");
+            let pos = location(&finding).expect("finding without location");
             let msg = finding.message.as_str();
             // 期待 message で前方一致すれば期待値に揃える (一致しなければ実際の値のまま diff に出る)
             let msg = if msg.starts_with(expected.1) { expected.1 } else { msg };
@@ -551,12 +613,12 @@ mod tests {
         let findings = load_parsed("strips_bom", b"\xEF\xBB\xBFmod x;");
 
         assert_eq!(findings.len(), 1, "{findings:?}");
-        assert_eq!(loc(&findings[0]), Some((1, 1)));
+        assert_eq!(location(&findings[0]), Some((1, 1)));
         assert_eq!(findings[0].file, "build.rs");
         assert!(findings[0].message.starts_with("mod x;"), "{:?}", findings[0]);
     }
 
-    /// 読み込みの失敗は Err (status error は呼び出し側の #31 で決める)
+    /// 読み込みの失敗は Err
     #[test]
     fn load_missing_file() {
         let script = script_at(temp_path("missing_file"));
