@@ -4,6 +4,7 @@ use cargo_metadata::{Metadata, camino::Utf8PathBuf};
 
 use crate::{
     cli::ScanOpts,
+    config::ANALYSIS_STACK_BYTES,
     error::Result,
     judge::{self, Finding, Rule, Severity, net},
     load::{self, Loaded},
@@ -12,9 +13,6 @@ use crate::{
     resolve,
     source::Source,
 };
-
-/// 解析用スレッドのスタックの大きさ (予約のみで，使用分しか消費しない)
-pub const ANALYSIS_STACK_BYTES: usize = 1024 * 1024 * 1024;
 
 /// build script 1つ分の結果
 pub struct ScriptReport {
@@ -282,6 +280,27 @@ mod tests {
         for (src, want) in cases {
             let got = analyze_source(Source::new("build.rs".into(), src.to_string()));
             assert_eq!(keys(&got), *want, "{src}");
+        }
+    }
+
+    /// 深い入れ子でも abort せず，上限を超えたものは `unanalyzable` になること
+    #[test]
+    fn deep_nesting_does_not_overflow() {
+        let cases: Vec<(String, &[(&str, usize)])> = vec![
+            (format!("fn main() {{ let _ = {}1{}; }}", "(".repeat(5000), ")".repeat(5000)), &[]),
+            (format!("#[cfg(any())] use a{};", "::a".repeat(20000)), &[("unanalyzable", 1)]),
+            (format!("fn main() {{ {}1{}; }}", "f(".repeat(128), ")".repeat(128)), &[]),
+            (
+                format!("fn main() {{ {}1{}; }}", "f(".repeat(129), ")".repeat(129)),
+                &[("unanalyzable", 1)],
+            ),
+            (format!("use a {};", "::a".repeat(32)), &[]),
+            (format!("use a {};", "::a".repeat(33)), &[("unanalyzable", 1)]),
+        ];
+
+        for (i, (src, want)) in cases.into_iter().enumerate() {
+            let got = analyze_source(Source::new("build.rs".into(), src.to_string()));
+            assert_eq!(keys(&got), *want, "{i}");
         }
     }
 
