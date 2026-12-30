@@ -2,6 +2,7 @@ use std::process::ExitCode;
 
 use cargo_buildscan::cli::{self, Command};
 use cargo_buildscan::error::Result;
+use cargo_buildscan::report::human;
 use cargo_buildscan::scan;
 
 const EXIT_ERROR: u8 = 2;
@@ -28,8 +29,7 @@ fn run() -> Result<ExitCode> {
         }
         Command::Scan(opts) => {
             let scan_result = scan::scan(&opts)?;
-            // TODO(#35): report::human::render に置き換える
-            println!("{:?}", scan_result.summary());
+            print!("{}", human::render(&scan_result));
             Ok(ExitCode::from(scan_result.exit_code()))
         }
     }
