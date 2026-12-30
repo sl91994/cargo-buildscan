@@ -1,3 +1,5 @@
+use std::{panic, thread};
+
 use cargo_metadata::{Metadata, camino::Utf8PathBuf};
 
 use crate::{
@@ -10,6 +12,9 @@ use crate::{
     resolve,
     source::Source,
 };
+
+/// 解析用スレッドのスタックの大きさ (予約のみで，使用分しか消費しない)
+pub const ANALYSIS_STACK_BYTES: usize = 1024 * 1024 * 1024;
 
 /// build script 1つ分の結果
 pub struct ScriptReport {
@@ -142,8 +147,10 @@ fn analyze(loaded: Loaded) -> Vec<Finding> {
 
 /// テキストから `finding` を求める
 pub fn analyze_source(source: Source) -> Vec<Finding> {
-    let loaded = load::parse(source);
-    analyze(loaded)
+    with_large_stack(|| {
+        let loaded = load::parse(source);
+        analyze(loaded)
+    })
 }
 
 /// build script 1つを解析する．読み込みに失敗しても `Outcome::Error` にして返す
@@ -185,10 +192,26 @@ pub fn scan_metadata(meta: &Metadata) -> ScanResult {
     ScanResult { scripts, proc_macros }
 }
 
+/// 大きいスタックサイズ (`ANALYSIS_STACK_BYTES`) を持つスレッドで `f` を実行し，その結果を返す
+/// - スタックを使い切ると，プロセス全体が abort するため
+fn with_large_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+    thread::scope(|scope| {
+        let handle = thread::Builder::new()
+            .stack_size(ANALYSIS_STACK_BYTES)
+            .spawn_scoped(scope, f)
+            .expect("failed to spawn analysis thread");
+
+        match handle.join() {
+            Ok(val) => val,
+            Err(payload) => panic::resume_unwind(payload),
+        }
+    })
+}
+
 /// `cargo metadata` を実行してスキャンする．`Err` はツール自体の失敗だけ
 pub fn scan(opts: &ScanOpts) -> Result<ScanResult> {
     let meta = resolve::run(opts)?;
-    Ok(scan_metadata(&meta))
+    Ok(with_large_stack(|| scan_metadata(&meta)))
 }
 
 #[cfg(test)]
