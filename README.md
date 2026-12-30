@@ -79,7 +79,7 @@ cargo buildscan [OPTIONS]
 | ---------------- | ------------------------------------------------------------------------------------------------------- | ------ |
 | `net`            | ネットワークアクセス (`std::net` や既知の HTTP クレート)                                                | high   |
 | `set-executable` | 実行権限の付与 (`set_mode`，`from_mode`，`set_permissions`)                                             | high   |
-| `unanalyzable`   | 構文エラー，外部ファイルの `mod`，`include!` 類とその改名，`std::fs` などからのグロブインポート，多すぎる `use` の別名，サイズ超過 | high   |
+| `unanalyzable`   | 構文エラー，外部ファイルの `mod`，`include!` 類とその改名，`std::fs` などからのグロブインポート，多すぎる `use` の別名，深すぎる入れ子 (`use` のパス，関数呼び出し)，サイズ超過 | high   |
 | `spawn`          | rustc と判定できないプロセス起動                                                                        | medium |
 | `fs-write`       | `env::temp_dir` / `env::home_dir` の使用，絶対パスや `..` を含むパスへの書き込み・削除                  | medium |
 
