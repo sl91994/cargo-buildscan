@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use syn::{UseTree, ext::IdentExt};
 
 use crate::{
-    config::unanalyzable::{GLOB_FORBIDDEN_MODULES, GLOB_FORBIDDEN_PREFIXES},
+    config::unanalyzable::{GLOB_FORBIDDEN_MODULES, GLOB_FORBIDDEN_PREFIXES, INCLUDE_MACROS},
     judge::{Finding, Rule},
     source::Source,
 };
@@ -51,6 +51,8 @@ pub(crate) fn ends_with(path: &[String], suffix: &[&str]) -> bool {
 pub struct Aliases {
     /// 名前から対応する完全パス候補への対応表
     map: HashMap<String, Vec<Segments>>,
+    /// 候補数か連鎖の回数の上限により，登録しきれなかった候補があるか
+    truncated: bool,
 }
 
 impl Aliases {
@@ -111,62 +113,86 @@ impl Aliases {
         out
     }
 
+    /// 上限により，照合しきれない名前があるか．`true` なら見落としがあり得る
+    pub fn is_truncated(&self) -> bool {
+        self.truncated
+    }
+
     /// 別名の値がさらに別名で始まる連鎖の解決
     /// 例: `use std::process as p; use p::Command;`
     fn resolve_chains(&mut self) {
         for _ in 0..MAX_CHAIN_ROUNDS {
-            let mut found: Vec<(String, Segments)> = Vec::new();
-
-            // self.map を走査し，expand() の結果を found に積む
-            for (name, paths) in &self.map {
-                for path in paths {
-                    // 先頭が自分自身ならスキップ (use foo::foo; が foo::foo::foo... となるのを防ぐ)
-                    if path.first() == Some(name) {
-                        continue;
-                    }
-
-                    for expanded in self.expand(path) {
-                        found.push((name.clone(), expanded));
-                    }
-                }
-            }
-
             let mut changed = false;
 
-            // found を insert() する
-            for (name, path) in found {
-                // 自己写像と重複なら，false．push() したら true
+            for (name, path) in self.chained_paths() {
                 changed |= self.insert(name, path);
             }
 
-            // 何も増えなければ終了する
+            // 何も増えなければ，最後までたどれている
             if !changed {
-                break;
+                return;
             }
         }
+
+        // 上限までたどっても新しい候補が残っていれば，たどりきれていない
+        let unresolved = self.chained_paths().iter().any(|(name, path)| self.is_new(name, path));
+        self.truncated |= unresolved;
+    }
+
+    /// 登録済みのパスの先頭を，もう1段だけ別名で置き換えた (名前, パス) の一覧を返す (登録済みのものも含む)
+    /// 例: `p -> std::process` と `Command -> p::Command` -> `(Command, std::process::Command)`
+    fn chained_paths(&self) -> Vec<(String, Segments)> {
+        let mut found = Vec::new();
+
+        for (name, paths) in &self.map {
+            for path in paths {
+                let Some((head, rest)) = path.split_first() else { continue };
+
+                // 先頭が自分自身ならスキップ (use foo::foo; が foo::foo::foo... となるのを防ぐ)
+                if head == name {
+                    continue;
+                }
+
+                for cand in self.map.get(head).into_iter().flatten() {
+                    // 置き換え済みならスキップ
+                    // (use time::{time, Duration}; の Duration が time::time::time::...::Duration と伸び続けるのを防ぐ)
+                    if path.starts_with(cand) {
+                        continue;
+                    }
+
+                    found.push((name.clone(), cand.iter().chain(rest).cloned().collect()));
+                }
+            }
+        }
+
+        found
+    }
+
+    /// `name` -> `path` が，登録すべき新しい候補か
+    fn is_new(&self, name: &str, path: &Segments) -> bool {
+        // 自己写像 (use foo; -> foo -> [foo]) は登録しない
+        // 名前は同じだがセグメントが1ではない (use foo::foo; -> foo -> [foo, foo]) を正常に判断するため，path.len() == 1 を付ける
+        let is_self_map = path.len() == 1 && path[0] == name;
+
+        !is_self_map && !self.map.get(name).is_some_and(|paths| paths.contains(path))
     }
 
     /// 重複を避けて `name` -> `path` を登録する．新規追加で `true` を返す
     fn insert(&mut self, name: String, path: Segments) -> bool {
-        // 自己写像 (use foo; -> foo -> [foo]) は登録しない
-        // 名前は同じだがセグメントが1ではない (use foo::foo; -> foo -> [foo, foo]) を正常に判断するため，path.len() == 1 を付ける
-        if path.len() == 1 && path[0] == name {
+        // 重複を打ち切りに数えないよう，上限より先に調べる
+        if !self.is_new(&name, &path) {
             return false;
         }
 
         let paths = self.map.entry(name).or_default();
 
-        // MEMO: 上限を超えた候補を捨てるため，見落としになり得る
         if paths.len() >= MAX_CANDIDATES {
+            self.truncated = true;
             return false;
         }
 
-        if !paths.contains(&path) {
-            paths.push(path);
-            true
-        } else {
-            false
-        }
+        paths.push(path);
+        true
     }
 }
 
@@ -281,6 +307,37 @@ pub fn forbidden_globs(file: &syn::File, aliases: &Aliases, source: &Source) -> 
     findings
 }
 
+/// `include!` 類を改名する `use` を `unanalyzable` にする
+///
+/// - 改名後の呼び出し (`inc!(..)`) は名前で照合できず，マクロの中にあれば見えないため，`use` の時点で報告する
+/// - 自前の `mod` で再公開したものも捉えるため，パスの末尾だけで照合する
+/// - 例: `use std::include as inc;` -> 1件，`use std::include;` -> 0件 (呼び出し側で検出できる)
+pub fn renamed_includes(file: &syn::File, source: &Source) -> Vec<Finding> {
+    let mut findings = Vec::new();
+
+    for item in collect(file).uses {
+        for entry in flatten_use(item) {
+            let UseKind::Rename(rename) = &entry.kind else { continue };
+
+            let is_include =
+                entry.path.last().is_some_and(|name| INCLUDE_MACROS.contains(&name.as_str()));
+
+            // `as _` は名前を束縛しないため，呼び出せない
+            if !is_include || rename == "_" {
+                continue;
+            }
+
+            let message = format!(
+                "use {} as {rename}; (renamed include macro is not analyzed)",
+                entry.path.join(SEPARATOR)
+            );
+            findings.push(Finding::at(Rule::Unanalyzable, source, entry.span, message));
+        }
+    }
+
+    findings
+}
+
 /// ファイル内の全ての use / extern crate への参照を集める
 #[derive(Default)]
 struct UseItems<'ast> {
@@ -312,7 +369,7 @@ mod tests {
         judge::{Finding, Rule},
         names::{
             Aliases, MAX_CANDIDATES, SEPARATOR, Segments, UseKind, collect, ends_with, flatten_use,
-            forbidden_globs, segments,
+            forbidden_globs, renamed_includes, segments,
         },
         source::Source,
     };
@@ -328,6 +385,26 @@ mod tests {
         let file = parse_file(src).unwrap();
         let source = Source::new("build.rs".to_string(), src.to_string());
         forbidden_globs(&file, &Aliases::build(&file), &source)
+    }
+
+    /// `src` をパースし，`renamed_includes()` の結果を返す
+    fn renames(src: &str) -> Vec<Finding> {
+        let file = parse_file(src).unwrap();
+        let source = Source::new("build.rs".to_string(), src.to_string());
+        renamed_includes(&file, &source)
+    }
+
+    /// `n` 個の異なる候補を持つ `f` を作り，最後に `last` を続ける
+    /// 例: `(2, "use std::fs as f;")` -> `"use a0::x as f; use a1::x as f; use std::fs as f;"`
+    fn colliding(n: usize, last: &str) -> String {
+        (0..n).map(|i| format!("use a{i}::x as f; ")).collect::<String>() + last
+    }
+
+    /// `a0` から `an` まで，`n` 段の別名の連鎖を作る
+    /// 例: `2` -> `"use std::fs as a0; use a0 as a1; use a1 as a2;"`
+    fn chain(n: usize) -> String {
+        let links: String = (0..n).map(|i| format!("use a{i} as a{}; ", i + 1)).collect();
+        format!("use std::fs as a0; {links}")
     }
 
     /// `src` をパースし，`Aliases::build` の `expand(&args(path))` の結果に `segs(want)` が含まれるかを返す
@@ -452,6 +529,44 @@ mod tests {
         }
     }
 
+    /// 候補数の上限を超えたときだけ，打ち切りとして記録されること
+    #[test]
+    fn truncated_by_candidates() {
+        let full = MAX_CANDIDATES;
+        // [(src, 期待値)]
+        let cases = [
+            (colliding(full - 1, "use std::fs as f;"), false), // 上限ちょうど
+            (colliding(full, "use std::fs as f;"), true),
+            (colliding(full, "use a0::x as f;"), false), // 重複は数えない
+        ];
+
+        for (i, (src, want)) in cases.iter().enumerate() {
+            assert_eq!(build(src).is_truncated(), *want, "case {i}");
+        }
+    }
+
+    /// 連鎖をたどりきれなかったときだけ，打ち切りとして記録されること
+    #[test]
+    fn truncated_by_chain() {
+        // [(src, 期待値)]
+        let cases = [
+            ("use std::process as p; use p::Command;".to_string(), false),
+            (chain(4), false),
+            (chain(40), true),
+            // クレートと同名の項目: 同じ置き換えの繰り返しは，連鎖に数えない
+            ("use time::{time, Duration};".to_string(), false),
+            ("use quote::{self, quote, format_ident};".to_string(), false),
+            ("use a::b; use b::a;".to_string(), true), // 互いを指す循環は終わらない
+        ];
+
+        for (src, want) in &cases {
+            assert_eq!(build(src).is_truncated(), *want, "{src}");
+        }
+
+        // 打ち切られなければ，最後の名前まで解決できている
+        assert!(expands_to(&chain(4), "a4::write", "std::fs::write"));
+    }
+
     /// 別名が完全パスに展開されること
     #[test]
     fn expand_resolves_aliases() {
@@ -538,6 +653,50 @@ mod tests {
 
         let site = finding.site.as_ref().unwrap();
         assert_eq!((site.location.line, site.location.column), (2, 14));
+    }
+
+    /// `include!` 類を改名する `use` だけが報告されること
+    #[test]
+    fn renamed_includes_counts() {
+        // [(src, 件数)]
+        let cases = [
+            ("use std::include as inc;", 1),
+            ("use core::include_str as s;", 1),
+            ("use ::std::include_bytes as b;", 1),
+            ("use std::{include as a, include_str as b, fs as c};", 2),
+            ("use std::prelude::v1::include as inc;", 1),
+            ("use std as s; use s::include as inc;", 1),
+            ("use std::r#include as inc;", 1), // `r#` 付き
+            ("fn main() { use std::include as inc; }", 1),
+            // 自前の mod で再公開したもの (パスは std で始まらない)
+            ("mod m { pub use std::include; } use m::include as inc;", 1),
+            ("use std::include;", 0), // 改名しなければ，呼び出し側で検出できる
+            ("use std::include as _;", 0), // 名前を束縛しない
+            ("use std::fs as include;", 0), // 改名後の名前は見ない
+            ("use std::includes as inc;", 0),
+            ("use include::x as inc;", 0), // 末尾でない
+        ];
+
+        for (src, want) in cases {
+            assert_eq!(renames(src).len(), want, "{src}");
+        }
+    }
+
+    /// 報告の rule，message と位置 (元のマクロ名の行・列)
+    #[test]
+    fn renamed_includes_reports_macro_location() {
+        let findings = renames("\nuse std::include as inc;");
+        assert_eq!(findings.len(), 1);
+
+        let finding = &findings[0];
+        assert_eq!(finding.rule, Rule::Unanalyzable);
+        assert_eq!(
+            finding.message,
+            "use std::include as inc; (renamed include macro is not analyzed)"
+        );
+
+        let site = finding.site.as_ref().unwrap();
+        assert_eq!((site.location.line, site.location.column), (2, 10));
     }
 
     /// ends_with() のテスト

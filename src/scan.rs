@@ -3,7 +3,7 @@ use cargo_metadata::{Metadata, camino::Utf8PathBuf};
 use crate::{
     cli::ScanOpts,
     error::Result,
-    judge::{self, Finding, Severity, net},
+    judge::{self, Finding, Rule, Severity, net},
     load::{self, Loaded},
     locate::{self, BuildScript, Located},
     names::{self, Aliases},
@@ -121,6 +121,17 @@ fn analyze(loaded: Loaded) -> Vec<Finding> {
         Loaded::Parsed { source, file, mut findings } => {
             let aliases = Aliases::build(&file);
             findings.extend(names::forbidden_globs(&file, &aliases, &source));
+            findings.extend(names::renamed_includes(&file, &source));
+
+            // 別名を照合しきれないと見落としになるため，そのまま報告する
+            if aliases.is_truncated() {
+                findings.push(Finding::without_location(
+                    Rule::Unanalyzable,
+                    source.path.clone(),
+                    "too many `use` aliases (not fully resolved)".to_string(),
+                ));
+            }
+
             findings.extend(judge::judge(&file, &source, &aliases));
 
             findings
@@ -243,6 +254,30 @@ mod tests {
                 "fn main() {\n    let b = ureq::get(u);\n    let p = env::temp_dir().join(n);\n    fs::write(&p, b);\n    fs::set_permissions(&p, m);\n    Command::new(&p).spawn();\n}",
                 &[("net", 2), ("fs-write", 3), ("set-executable", 5), ("spawn", 6)],
             ),
+        ];
+
+        for (src, want) in cases {
+            let got = analyze_source(Source::new("build.rs".into(), src.to_string()));
+            assert_eq!(keys(&got), *want, "{src}");
+        }
+    }
+
+    /// `include!` 類の改名と別名の打ち切りが，`finding` なしにならないこと
+    #[test]
+    fn analyze_source_reports_evasive_aliases() {
+        // 別名の候補の上限を，無関係な候補で埋めてから本物を置く
+        let decoys: String = (0..64).map(|i| format!("use a{i}::x as f; ")).collect();
+        let collided =
+            format!("{decoys}\nuse std::fs as f;\nfn main() {{ f::write(\"/tmp/x\", b); }}");
+
+        let cases: &[(&str, &[(&str, usize)])] = &[
+            ("use std::include as inc;\ninc!(\"evil.rs\");", &[("unanalyzable", 1)]),
+            // 改名後の呼び出しがマクロの中にある
+            (
+                "use std::include_str as s;\nfn main() { println!(\"{}\", s!(\"x\")); }",
+                &[("unanalyzable", 1)],
+            ),
+            (&collided, &[("unanalyzable", 0)]),
         ];
 
         for (src, want) in cases {

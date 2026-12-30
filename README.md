@@ -79,7 +79,7 @@ cargo buildscan [OPTIONS]
 | ---------------- | ------------------------------------------------------------------------------------------------------- | ------ |
 | `net`            | ネットワークアクセス (`std::net` や既知の HTTP クレート)                                                | high   |
 | `set-executable` | 実行権限の付与 (`set_mode`，`from_mode`，`set_permissions`)                                             | high   |
-| `unanalyzable`   | 構文エラー，外部ファイルの `mod`，`include!` 類，`std::fs` などからのグロブインポート，サイズ超過     | high   |
+| `unanalyzable`   | 構文エラー，外部ファイルの `mod`，`include!` 類とその改名，`std::fs` などからのグロブインポート，多すぎる `use` の別名，サイズ超過 | high   |
 | `spawn`          | rustc と判定できないプロセス起動                                                                        | medium |
 | `fs-write`       | `env::temp_dir` / `env::home_dir` の使用，絶対パスや `..` を含むパスへの書き込み・削除                  | medium |
 
@@ -115,7 +115,7 @@ v0.1 は拒否リスト方式であり，攻撃者は本ツールのルールを
 - 拒否リストにない操作．ファイルや環境変数の読み取り，`OpenOptions` による書き込み，リンク作成，FFI，外部プログラムを指定する引数 (`cc::Build::compiler`，`cargo:rustc-link-arg` など)．
 - `set_mode` などの名前がコードに現れない実行権限の付与．アーカイブの展開 (`tar`，`zip` など)，`fs::copy` による権限の引き継ぎ，`libc::chmod` など．
 - マクロの中の操作 (`println!("{:?}", Command::new("sh").spawn())` など)．
-- 変数を経由した書き込み先 (`let p = "/tmp/x"; fs::write(p, ..)`)，`type` エイリアスを経由した名前，上限を超えて重ねた `use` の別名．
+- 変数を経由した書き込み先 (`let p = "/tmp/x"; fs::write(p, ..)`)，`type` エイリアスを経由した名前．
 - 相対パスへの書き込み (`fs::write("src/generated.rs", ..)`)．`OUT_DIR` ではなくパッケージのソース内に書き込みますが，`..` を含まなければ報告されません．
 - build-dependency のライブラリ側や，外部ファイル (C ソース，ビルドスクリプト) に置かれた悪性処理．
 
