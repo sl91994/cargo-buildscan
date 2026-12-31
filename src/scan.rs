@@ -259,6 +259,8 @@ mod tests {
     /// `analyze_source()` に関するテスト
     #[test]
     fn test_analyze_source() {
+        let aliases: String = (0..63).map(|i| format!("use a{i} as f;")).collect();
+        let group = |n: usize| (0..n).map(|i| format!("b{i}")).collect::<Vec<_>>().join(", ");
         let cases: &[(&str, &[(&str, usize)])] = &[
             ("fn main() {}", &[]),
             // Load，names，Judge の finding がすべて入る
@@ -275,6 +277,13 @@ mod tests {
                 "fn main() {\n    let b = ureq::get(u);\n    let p = env::temp_dir().join(n);\n    fs::write(&p, b);\n    fs::set_permissions(&p, m);\n    Command::new(&p).spawn();\n}",
                 &[("net", 2), ("fs-write", 3), ("set-executable", 5), ("spawn", 6)],
             ),
+            // 識別子の長さ (128 は上限ちょうど)
+            (&format!("use {}::b;", "a".repeat(128)), &[]),
+            (&format!("use {}::b;", "a".repeat(129)), &[("unanalyzable", 1)]),
+            (&format!("extern crate {} as f;", "a".repeat(129)), &[("unanalyzable", 1)]),
+            // 別名63個 + グループ import
+            (&format!("{aliases}use f::{{{}}};", group(100)), &[]),
+            (&format!("{aliases}use f::{{{}}};", group(300)), &[("unanalyzable", 0)]),
         ];
 
         for (src, want) in cases {
