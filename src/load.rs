@@ -8,7 +8,10 @@ use proc_macro2::TokenTree;
 use syn::{Expr, Lit, Meta, MetaNameValue, visit::Visit};
 
 use crate::{
-    config::{self, unanalyzable},
+    config::{
+        self,
+        unanalyzable::{self, MAX_IDENT_BYTES},
+    },
     judge::{Finding, Rule},
     locate::BuildScript,
     names::ident_name,
@@ -238,6 +241,9 @@ impl<'ast> Visit<'ast> for Limits {
                 item.use_token.span,
                 "use path is too deep (not analyzed)".to_string(),
             ));
+        } else {
+            // 上限以内の時は，中に進む (use の中の識別子に visit_ident() が届く)
+            syn::visit::visit_item_use(self, item);
         }
     }
 
@@ -256,6 +262,17 @@ impl<'ast> Visit<'ast> for Limits {
         }
 
         self.call_depth -= 1;
+    }
+
+    /// 識別子が長すぎれば `exceeded` に記録する
+    /// - 長すぎる `use <ident>` で abort が起こるため
+    fn visit_ident(&mut self, ident: &'ast proc_macro2::Ident) {
+        let len = ident.to_string().len();
+
+        if len > MAX_IDENT_BYTES {
+            self.exceeded
+                .get_or_insert((ident.span(), "identifier is too long (not analyzed)".to_string()));
+        }
     }
 }
 

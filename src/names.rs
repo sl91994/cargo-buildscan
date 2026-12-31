@@ -13,6 +13,8 @@ pub const SEPARATOR: &str = "::";
 /// パスのセグメント列 (識別子のみ．ジェネリクス引数，先頭の `::`，`r#` は除く)
 pub type Segments = Vec<String>;
 
+/// 連鎖の解決で，1回に作るパスの数の上限
+const MAX_CHAINED_PATHS: usize = 16 * 1024;
 /// 連鎖した別名をたどる回数の上限
 const MAX_CHAIN_ROUNDS: usize = 4;
 /// 1つの名前に対して保持する候補数の上限 (循環した別名による候補数の爆発を防ぐ)
@@ -124,7 +126,14 @@ impl Aliases {
         for _ in 0..MAX_CHAIN_ROUNDS {
             let mut changed = false;
 
-            for (name, path) in self.chained_paths() {
+            let chained_paths = self.chained_paths();
+            // 上限に達していたら，未登録ありのフラグを立てて打ち切る
+            if chained_paths.len() >= MAX_CHAINED_PATHS {
+                self.truncated = true;
+                return;
+            }
+
+            for (name, path) in chained_paths {
                 changed |= self.insert(name, path);
             }
 
@@ -134,13 +143,14 @@ impl Aliases {
             }
         }
 
-        // 上限までたどっても新しい候補が残っていれば，たどりきれていない
-        let unresolved = self.chained_paths().iter().any(|(name, path)| self.is_new(name, path));
-        self.truncated |= unresolved;
+        // 件数が上限に達している，または is_new() なものが残っている場合 truncated にする
+        let chained_paths = self.chained_paths();
+        self.truncated |= chained_paths.len() >= MAX_CHAINED_PATHS
+            || chained_paths.iter().any(|(name, path)| self.is_new(name, path));
     }
 
     /// 登録済みのパスの先頭を，もう1段だけ別名で置き換えた (名前, パス) の一覧を返す (登録済みのものも含む)
-    /// 例: `p -> std::process` と `Command -> p::Command` -> `(Command, std::process::Command)`
+    /// - 例: `p -> std::process` と `Command -> p::Command` -> `(Command, std::process::Command)`
     fn chained_paths(&self) -> Vec<(String, Segments)> {
         let mut found = Vec::new();
 
@@ -158,6 +168,11 @@ impl Aliases {
                     // (use time::{time, Duration}; の Duration が time::time::time::...::Duration と伸び続けるのを防ぐ)
                     if path.starts_with(cand) {
                         continue;
+                    }
+
+                    // 連鎖解決のパス数の上限に達したら，そこで打ち切って返す
+                    if found.len() >= MAX_CHAINED_PATHS {
+                        return found;
                     }
 
                     found.push((name.clone(), cand.iter().chain(rest).cloned().collect()));
@@ -308,7 +323,6 @@ pub fn forbidden_globs(file: &syn::File, aliases: &Aliases, source: &Source) -> 
 }
 
 /// `include!` 類を改名する `use` を `unanalyzable` にする
-///
 /// - 改名後の呼び出し (`inc!(..)`) は名前で照合できず，マクロの中にあれば見えないため，`use` の時点で報告する
 /// - 自前の `mod` で再公開したものも捉えるため，パスの末尾だけで照合する
 /// - 例: `use std::include as inc;` -> 1件，`use std::include;` -> 0件 (呼び出し側で検出できる)
@@ -408,7 +422,7 @@ mod tests {
     }
 
     /// `src` をパースし，`Aliases::build` の `expand(&args(path))` の結果に `segs(want)` が含まれるかを返す
-    /// 入力例: expands_to("use std::process::Command as C;", "C::new", "std::process::Command::new")
+    /// 入力例: `expands_to("use std::process::Command as C;", "C::new", "std::process::Command::new")`
     fn expands_to(src: &str, path: &str, want: &str) -> bool {
         build(src).expand(&segs(path)).contains(&segs(want))
     }
