@@ -138,7 +138,11 @@ pub(crate) mod tests {
         for text in cases {
             let src = source(text);
             for line in 1..=5 {
-                assert_eq!(src.line_text(line), text.lines().nth(line - 1), "{text:?}, Line: {line}");
+                assert_eq!(
+                    src.line_text(line),
+                    text.lines().nth(line - 1),
+                    "{text:?}, Line: {line}"
+                );
             }
         }
     }
