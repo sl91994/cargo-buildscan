@@ -7,11 +7,12 @@ use proc_macro2::Span;
 use syn::visit::Visit;
 
 use crate::{
-    config::{ModulePath, PathSuffix},
+    config::{self, ModulePath, PathSuffix},
     names::{
         Aliases, SEPARATOR, Segments, UseEntry, UseKind, ends_with, flatten_use, segments,
         starts_with,
     },
+    report::sanitize::truncate,
     source::{Location, Source},
 };
 
@@ -103,8 +104,9 @@ impl Finding {
     pub fn at(rule: Rule, source: &Source, span: Span, message: String) -> Self {
         let location = source.location(span);
         // 取得できない場合は panic を避けて，空文字列にフォールバック
-        let snippet = source.line_text(location.line).unwrap_or_default().trim().to_owned();
-        let site: Site = Site { location, snippet };
+        let snippet = source.line_text(location.line).unwrap_or_default().trim();
+        let truncated = truncate(snippet, config::MAX_SNIPPET_CHARS).into_owned();
+        let site: Site = Site { location, snippet: truncated };
 
         Self { rule, file: source.path.to_string(), site: Some(site), message }
     }
@@ -549,6 +551,38 @@ mod tests {
                 message: "ureq::get".to_owned(),
             }
         );
+    }
+
+    /// スニペットは前後の空白を除いてから，`MAX_SNIPPET_CHARS` 文字に切り詰める
+    /// - 行全体を複製すると，1行に大量の `finding` がある入力でメモリを使い切るため
+    #[test]
+    fn at_truncates_long_snippet() {
+        let max = config::MAX_SNIPPET_CHARS;
+
+        // (行の内容，位置を求める識別子，期待するスニペット)
+        let cases = [
+            // 上限ちょうど．行頭の空白は文字数に含めない
+            (format!("    {}", "a".repeat(max)), "a".repeat(max), "a".repeat(max)),
+            (
+                format!("    {}", "a".repeat(max + 1)),
+                "a".repeat(max + 1),
+                format!("{}…", "a".repeat(max)),
+            ),
+            // バイト数ではなく文字数で数える
+            ("あ".repeat(max), "あ".repeat(max), "あ".repeat(max)),
+            // 切り詰めた範囲より後ろにある `finding` でも，行の先頭から切り出す
+            (
+                format!("{}target", "b;".repeat(max)),
+                "target".to_owned(),
+                format!("{}…", "b;".repeat(max / 2)),
+            ),
+        ];
+
+        for (i, (text, name, want)) in cases.into_iter().enumerate() {
+            let source = Source::new("build.rs".to_owned(), text);
+            let finding = Finding::at(Rule::Net, &source, span_of(&source, &name), String::new());
+            assert_eq!(finding.site.unwrap().snippet, want, "case {i}");
+        }
     }
 
     #[test]
