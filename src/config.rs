@@ -39,6 +39,9 @@ pub mod unanalyzable {
     /// 関数呼び出しの入れ子の上限
     pub const MAX_CALL_DEPTH: usize = 128;
 
+    /// 識別子の長さの上限 (バイト数)
+    pub const MAX_IDENT_BYTES: usize = 128;
+
     /// 読み込まずに `unanalyzable` にするマクロ
     pub const INCLUDE_MACROS: &[&str] = &["include", "include_str", "include_bytes"];
 
