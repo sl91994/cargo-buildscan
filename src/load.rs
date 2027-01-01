@@ -1,3 +1,8 @@
+//! Load / Parse: reads the root file of a build script and builds its syntax tree.
+//!
+//! Inputs that stop the analysis, external `mod` declarations, and the `include!` family become
+//! `unanalyzable` here. Glob imports and renamed `include!` macros are handled in `names.rs`.
+
 use std::{
     fmt::Display,
     fs::File,
@@ -18,20 +23,24 @@ use crate::{
     source::Source,
 };
 
-/// Load / Parse の結果
+/// Result of Load / Parse.
 pub enum Loaded {
-    /// 構文解析できた場合
+    /// The file could be parsed. `findings` holds the external `mod` declarations and the
+    /// `include!` family.
     Parsed { source: Source, file: syn::File, findings: Vec<Finding> },
-    /// これ以上解析できない場合 (サイズ超過，UTF-8でない，構文エラー, 深すぎる入れ子)
+    /// The file cannot be analyzed any further (too large, not UTF-8, a syntax error, nested too
+    /// deeply, or an identifier that is too long).
     Unanalyzable(Finding),
 }
 
-/// ファイルを読み込んで `parse()` する
+/// Reads the file and passes it to `parse()`.
+/// - `Err` is only for a file that cannot be opened or read. A file that is too large or not UTF-8
+///   is `Loaded::Unanalyzable`.
 pub fn load(script: &BuildScript) -> io::Result<Loaded> {
     let mut buf: Vec<u8> = Vec::new();
     File::open(&script.src_path)?.take(config::MAX_FILE_BYTES + 1).read_to_end(&mut buf)?;
 
-    // サイズ上限チェック
+    // Check the size limit
     if buf.len() as u64 > config::MAX_FILE_BYTES {
         return Ok(Loaded::Unanalyzable(Finding::without_location(
             Rule::Unanalyzable,
@@ -54,8 +63,8 @@ pub fn load(script: &BuildScript) -> io::Result<Loaded> {
     Ok(parse(Source::new(script.display_path.clone(), text)))
 }
 
-/// 読み込み済みのテキストを解析する．
-/// 単体テストと fixture (#37) から使用する
+/// Parses text that has already been read.
+/// - Does not check the size (`load()` does).
 pub fn parse(source: Source) -> Loaded {
     let parsed = match syn::parse_file(&source.text) {
         Ok(f) => f,
@@ -69,16 +78,16 @@ pub fn parse(source: Source) -> Loaded {
         }
     };
 
-    // 解析ができないサイズの入れ子が存在するかチェックする
+    // Check for nesting that is too deep and identifiers that are too long
     let mut limits = Limits::default();
     limits.visit_file(&parsed);
 
-    // 入れ子が解析できない場合は，Unanalyzable で返す
+    // If a limit is exceeded, return Unanalyzable
     if let Some((span, message)) = limits.exceeded {
         return Loaded::Unanalyzable(Finding::at(Rule::Unanalyzable, &source, span, message));
     }
 
-    // パース結果を渡して，visitor から `findings` を受け取る
+    // Pass the parsed file to the visitor and receive its `findings`
     let mut v = ExternalInputs { source: &source, findings: Vec::new() };
     v.visit_file(&parsed);
     let findings = v.findings;
@@ -86,7 +95,7 @@ pub fn parse(source: Source) -> Loaded {
     Loaded::Parsed { source, file: parsed, findings }
 }
 
-/// `message` の構築: `mod util; (external module is not loaded)` (path は `#[path]` の値)
+/// Builds `message`: `mod util; (external module is not loaded)` (path is the value of `#[path]`).
 fn external_mod_message(name: impl Display, path: Option<&str>) -> String {
     match path {
         Some(p) => {
@@ -96,7 +105,8 @@ fn external_mod_message(name: impl Display, path: Option<&str>) -> String {
     }
 }
 
-/// `message` の構築: `include_str!("x.md") (included file is not loaded)` (arg が無ければ `(..)`)
+/// Builds `message`: `include_str!("x.md") (included file is not loaded)` (`(..)` if the argument
+/// is missing or is not a string literal).
 fn include_message(name: &syn::Ident, arg: Option<&str>) -> String {
     let name = ident_name(name);
 
@@ -106,12 +116,12 @@ fn include_message(name: &syn::Ident, arg: Option<&str>) -> String {
     }
 }
 
-/// `include!` 類のマクロ名か (`r#include` も同じ名前として扱う)
+/// Whether the name is a macro of the `include!` family (`r#include` is treated as the same name).
 fn is_include_macro(name: &syn::Ident) -> bool {
     unanalyzable::INCLUDE_MACROS.contains(&ident_name(name).as_str())
 }
 
-/// トークン列の先頭が文字列リテラルなら，その値を返す
+/// Returns the value of the string literal if the token stream starts with one.
 fn first_str_lit(tokens: proc_macro2::TokenStream) -> Option<String> {
     let token = tokens.into_iter().next()?;
 
@@ -123,30 +133,30 @@ fn first_str_lit(tokens: proc_macro2::TokenStream) -> Option<String> {
     }
 }
 
-/// 外部 mod と `include!` 類を集める visitor
+/// Visitor that collects external mods and the `include!` family.
 struct ExternalInputs<'a> {
     source: &'a Source,
     findings: Vec<Finding>,
 }
 
 impl ExternalInputs<'_> {
-    /// unanalyzable の finding を位置付きで追加する
+    /// Adds an unanalyzable finding with a location.
     fn report(&mut self, span: proc_macro2::Span, message: String) {
         self.findings.push(Finding::at(Rule::Unanalyzable, self.source, span, message));
     }
 
-    /// `#[path = "..."]` の値を返す．なければ None
+    /// Returns the value of `#[path = "..."]`, or None if there is none.
     fn path_attr(attrs: &[syn::Attribute]) -> Option<String> {
         attrs.iter().filter(|a| a.path().is_ident("path")).find_map(|a| match &a.meta {
             Meta::NameValue(MetaNameValue {
                 value: Expr::Lit(syn::ExprLit { lit: Lit::Str(s), .. }),
                 ..
             }) => Some(s.value()),
-            _ => None, // `#[path]` や `#[path(...)]` など想定外の形は無視
+            _ => None, // ignore unexpected forms such as `#[path]` and `#[path(...)]`
         })
     }
 
-    /// トークン列から `include!` 類と `mod x;` の並びを探す (Group 内に再帰する)
+    /// Searches the token stream for the `include!` family and for `mod x;` (recurses into Groups).
     fn scan_tokens(&mut self, tokens: proc_macro2::TokenStream) {
         let tokens = tokens.into_iter().collect::<Vec<TokenTree>>();
 
@@ -156,7 +166,7 @@ impl ExternalInputs<'_> {
                 [TokenTree::Ident(name), TokenTree::Punct(bang), rest @ ..]
                     if is_include_macro(name) && bang.as_char() == '!' =>
                 {
-                    // include! の引数を取得
+                    // Get the argument of include!
                     let arg = match rest.first() {
                         Some(TokenTree::Group(g)) => first_str_lit(g.stream()),
                         _ => None,
@@ -170,17 +180,17 @@ impl ExternalInputs<'_> {
                 {
                     self.report(kw.span(), external_mod_message(name, None));
                 }
-                // macro_rules! の中の mod $n;
+                // mod $n; inside macro_rules!
                 [
                     TokenTree::Ident(kw),
-                    TokenTree::Punct(dollar), // メタ変数の接頭辞
-                    TokenTree::Ident(name),   // メタ変数の名前
+                    TokenTree::Punct(dollar), // prefix of a metavariable
+                    TokenTree::Ident(name),   // name of a metavariable
                     TokenTree::Punct(semi),
                     ..,
                 ] if kw == "mod" && dollar.as_char() == '$' && semi.as_char() == ';' => {
                     self.report(kw.span(), external_mod_message(format_args!("${name}"), None));
                 }
-                // それ以外は再帰で潜る: (..)[..]{..}
+                // Otherwise, recurse: (..)[..]{..}
                 [TokenTree::Group(g), ..] => {
                     self.scan_tokens(g.stream());
                 }
@@ -192,9 +202,9 @@ impl ExternalInputs<'_> {
 
 impl<'ast> syn::visit::Visit<'ast> for ExternalInputs<'_> {
     fn visit_item_mod(&mut self, m: &'ast syn::ItemMod) {
-        // mod宣言 (mod <...>;) のみで，中身は別ファイルにある場合
+        // Only a mod declaration (mod <...>;), with its contents in another file
         if m.content.is_none() {
-            // #[path = ".."] の値を探す
+            // Look for the value of #[path = ".."]
             let path_attr_value: Option<String> = Self::path_attr(&m.attrs);
 
             let message = external_mod_message(&m.ident, path_attr_value.as_deref());
@@ -206,31 +216,31 @@ impl<'ast> syn::visit::Visit<'ast> for ExternalInputs<'_> {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
-        // mac.path の末尾が INCLUDE_MACROS なら report
+        // Report if the end of mac.path is in INCLUDE_MACROS
         if let Some(seg) = mac.path.segments.last()
             && is_include_macro(&seg.ident)
         {
-            // include! の引数を取得
+            // Get the argument of include!
             let arg = first_str_lit(mac.tokens.clone());
             self.report(
-                seg.ident.span(), // マクロ名の位置
+                seg.ident.span(), // position of the macro name
                 include_message(&seg.ident, arg.as_deref()),
             );
         }
 
-        // トークン列の走査
+        // Scan the token stream
         self.scan_tokens(mac.tokens.clone());
 
         syn::visit::visit_macro(self, mac);
     }
 }
 
-/// 解析を続けられない大きさの入れ子を探す visitor
+/// Visitor that looks for nesting too deep, or identifiers too long, to continue the analysis.
 #[derive(Default)]
 struct Limits {
-    /// 今いる位置の呼び出しの深さ
+    /// Call depth at the current position.
     call_depth: usize,
-    /// 最初に上限を超えた位置と `message`
+    /// Position and `message` of the first place that exceeded a limit.
     exceeded: Option<(proc_macro2::Span, String)>,
 }
 
@@ -242,7 +252,8 @@ impl<'ast> Visit<'ast> for Limits {
                 "use path is too deep (not analyzed)".to_string(),
             ));
         } else {
-            // 上限以内の時は，中に進む (use の中の識別子に visit_ident() が届く)
+            // Within the limit, go inside (so that visit_ident() reaches the identifiers in the
+            // use)
             syn::visit::visit_item_use(self, item);
         }
     }
@@ -250,11 +261,11 @@ impl<'ast> Visit<'ast> for Limits {
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
         self.call_depth += 1;
 
-        // 上限 (MAX_CALL_DEPTH) 以下なら中へ進む
+        // Go inside if within the limit (MAX_CALL_DEPTH)
         if unanalyzable::MAX_CALL_DEPTH >= self.call_depth {
             syn::visit::visit_expr_call(self, call);
         } else {
-            // 上限を超過した場合は，exceeded に記録し，中へは進まない
+            // Over the limit, record it in exceeded and do not go inside
             self.exceeded.get_or_insert((
                 call.paren_token.span.open(),
                 "calls are nested too deeply (not analyzed)".to_string(),
@@ -264,8 +275,9 @@ impl<'ast> Visit<'ast> for Limits {
         self.call_depth -= 1;
     }
 
-    /// 識別子が長すぎれば `exceeded` に記録する
-    /// - 長すぎる `use <ident>` で abort が起こるため
+    /// Records an identifier in `exceeded` if it is too long.
+    /// - This is because the path is copied for each item of a `use`, so a long identifier could
+    ///   exhaust memory and cause an abort.
     fn visit_ident(&mut self, ident: &'ast proc_macro2::Ident) {
         let len = ident.to_string().len();
 
@@ -276,7 +288,8 @@ impl<'ast> Visit<'ast> for Limits {
     }
 }
 
-/// `use` の段数が `left` を超えるか (`Path` で1段減らし，`Group` は減らさず各要素を調べる)
+/// Whether the depth of a `use` exceeds `left` (`Path` uses up one level; `Group` uses none, and
+/// each of its items is checked).
 fn use_too_deep(tree: &syn::UseTree, left: usize) -> bool {
     match &tree {
         syn::UseTree::Path(use_path) => {
@@ -289,7 +302,7 @@ fn use_too_deep(tree: &syn::UseTree, left: usize) -> bool {
         syn::UseTree::Group(use_group) => {
             use_group.items.iter().any(|use_tree| use_too_deep(use_tree, left))
         }
-        _ => false, // 末端なので false
+        _ => false, // false, because this is a leaf
     }
 }
 
@@ -308,7 +321,7 @@ mod tests {
     use cargo_metadata::camino::Utf8PathBuf;
     use proc_macro2::TokenStream;
 
-    /// parse して findings を返す．Unanalyzable なら panic
+    /// Parses and returns the findings. Panics if Unanalyzable.
     fn findings_of(text: &str) -> Vec<Finding> {
         let source = Source::new("build.rs".into(), text.into());
 
@@ -318,7 +331,7 @@ mod tests {
         }
     }
 
-    /// parse して Unanalyzable の Finding を返す．Parsed なら panic
+    /// Parses and returns the Unanalyzable Finding. Panics if Parsed.
     fn unanalyzable_of(text: &str) -> Finding {
         let source = Source::new("build.rs".into(), text.into());
 
@@ -328,26 +341,26 @@ mod tests {
         }
     }
 
-    /// finding の行と列．位置無しなら None
+    /// Line and column of a finding. None if it has no location.
     fn location(f: &Finding) -> Option<(usize, usize)> {
         f.site.as_ref().map(|s| (s.location.line, s.location.column))
     }
 
-    // load 用
-    /// テスト用の一時ファイルのパス (ファイルは作らない)
+    // For load
+    /// Path of a temporary file for tests (the file is not created).
     fn temp_path(name: &str) -> Utf8PathBuf {
         let temp_dir = env::temp_dir();
         let path = temp_dir.join(format!("cargo-buildscan-{}-{name}", process::id()));
         Utf8PathBuf::from_path_buf(path).unwrap()
     }
 
-    /// 一時ファイルを書き，そのパスを返す
+    /// Writes a temporary file and returns its path.
     fn write_temp(name: &str, bytes: &[u8]) -> Utf8PathBuf {
         let utf8_path = temp_path(name);
 
         let mut file = OpenOptions::new()
             .write(true)
-            .create_new(true) // 既存のファイルがあれば失敗する (リンクも辿らない)
+            .create_new(true) // fails if the file exists (links are not followed either)
             .open(&utf8_path)
             .unwrap();
         file.write_all(bytes).unwrap();
@@ -355,7 +368,7 @@ mod tests {
         utf8_path
     }
 
-    /// 一時ファイルに書いて load し，ファイルを消してから結果を返す
+    /// Writes to a temporary file, loads it, removes the file, and then returns the result.
     fn load_bytes(name: &str, bytes: &[u8]) -> io::Result<Loaded> {
         let path = write_temp(name, bytes);
         let script = script_at(path);
@@ -365,7 +378,7 @@ mod tests {
         loaded
     }
 
-    /// テスト用の `BuildScript`
+    /// `BuildScript` for tests.
     fn script_at(path: Utf8PathBuf) -> BuildScript {
         BuildScript {
             root: path.parent().unwrap().to_owned(),
@@ -374,7 +387,7 @@ mod tests {
         }
     }
 
-    /// load して Unanalyzable の Finding を返す．それ以外なら panic
+    /// Loads and returns the Unanalyzable Finding. Panics otherwise.
     fn load_unanalyzable(name: &str, bytes: &[u8]) -> Finding {
         match load_bytes(name, bytes) {
             Ok(Loaded::Unanalyzable(f)) => f,
@@ -385,7 +398,7 @@ mod tests {
         }
     }
 
-    /// load して Parsed の findings を返す．それ以外なら panic
+    /// Loads and returns the findings of Parsed. Panics otherwise.
     fn load_parsed(name: &str, bytes: &[u8]) -> Vec<Finding> {
         match load_bytes(name, bytes) {
             Ok(Loaded::Parsed { findings, .. }) => findings,
@@ -394,12 +407,13 @@ mod tests {
         }
     }
 
-    /// テーブル形式のテストの1ケース: (入力, 期待する finding の一覧: ((行, 列), message))
+    /// One case of a table-driven test: (input, expected findings: ((line, column), message)).
     type Case = (&'static str, &'static [((usize, usize), &'static str)]);
 
-    /// テーブル形式のテスト．各入力の finding がすべて unanalyzable で，位置と message が期待どおりか
+    /// Table-driven test. Checks that every finding of each input is unanalyzable, with the
+    /// expected location and message.
     ///
-    /// - 期待 message は前方一致させ，厳密一致させない (変更する可能性があるため)
+    /// - The expected message is matched as a prefix, not exactly (because it may change).
     fn check_cases_using_findings_of(cases: &[Case]) {
         for (text, expected) in cases {
             let findings = findings_of(text);
@@ -414,7 +428,8 @@ mod tests {
                 .map(|(i, f)| {
                     let location = location(f).expect("finding without location");
                     let msg = f.message.as_str();
-                    // 期待 message で前方一致すれば期待値に揃える (一致しなければ実際の値のまま diff に出る)
+                    // If the expected message matches as a prefix, use the expected value
+                    // (otherwise the actual value remains and appears in the diff)
                     let msg = match expected.get(i) {
                         Some(&(_, exp)) if msg.starts_with(exp) => exp,
                         _ => msg,
@@ -427,12 +442,14 @@ mod tests {
         }
     }
 
-    /// テーブル形式のテストの1ケース: (入力, 期待する単体 finding: ((行, 列), message))
+    /// One case of a table-driven test: (input, expected single finding: ((line, column),
+    /// message)).
     type UnitCase<'a> = (&'a str, ((usize, usize), &'a str));
 
-    /// テーブル形式のテスト．finding が unanalyzable で，位置と message が期待どおりか
+    /// Table-driven test. Checks that the finding is unanalyzable, with the expected location and
+    /// message.
     ///
-    /// - 期待 message は前方一致させ，厳密一致させない (変更する可能性があるため)
+    /// - The expected message is matched as a prefix, not exactly (because it may change).
     fn check_cases_using_unanalyzable_of(cases: &[UnitCase]) {
         for &(text, expected) in cases {
             let finding = unanalyzable_of(text);
@@ -440,7 +457,8 @@ mod tests {
 
             let pos = location(&finding).expect("finding without location");
             let msg = finding.message.as_str();
-            // 期待 message で前方一致すれば期待値に揃える (一致しなければ実際の値のまま diff に出る)
+            // If the expected message matches as a prefix, use the expected value
+            // (otherwise the actual value remains and appears in the diff)
             let msg = if msg.starts_with(expected.1) { expected.1 } else { msg };
 
             assert_eq!((pos, msg), expected, "input: {text}");
@@ -450,27 +468,27 @@ mod tests {
     // parse: external mod
     #[test]
     fn external_mod() {
-        // #[path] 付きの場合，位置は mod キーワードになる
+        // With #[path], the location is the mod keyword
         check_cases_using_findings_of(&[
-            // 一般的な外部mod
+            // Ordinary external mod
             ("mod util;", &[((1, 1), "mod util;")]),
-            // ネストされた外部mod (インラインmod の中，関数の中)
+            // Nested external mods (inside an inline mod, inside a function)
             ("mod a { mod b; }", &[((1, 9), "mod b;")]),
             ("fn main() { mod c; }", &[((1, 13), "mod c;")]),
-            // インラインmod が report されないこと
+            // An inline mod is not reported
             ("mod a { fn f() {} }", &[]),
-            // パス属性を持つ外部mod
+            // External mods with a path attribute
             (r#"#[path = "p.rs"] mod p;"#, &[((1, 18), r#"#[path = "p.rs"] mod p;"#)]),
             (
                 r#"#[cfg(unix)] #[path = "u.rs"] mod sys;"#,
                 &[((1, 31), r#"#[path = "u.rs"] mod sys;"#)],
             ),
-            // 予期しないパス属性が report されること
+            // Unexpected path attributes are reported
             (r#"#[path = 1] mod x;"#, &[((1, 13), "mod x;")]),
             (r#"#[cfg_attr(unix, path = "u.rs")] mod sys;"#, &[((1, 34), "mod sys;")]),
-            // 複数の findings
+            // Multiple findings
             ("mod a; mod b;", &[((1, 1), "mod a;"), ((1, 8), "mod b;")]),
-            // shebang (先頭の `#!` 行) は syn が読み飛ばし，構文エラーにならない
+            // syn skips a shebang (a leading `#!` line), so it is not a syntax error
             ("#!/usr/bin/env x\nmod x;", &[((2, 1), "mod x;")]),
         ]);
     }
@@ -479,22 +497,22 @@ mod tests {
     #[test]
     fn include_macros() {
         check_cases_using_findings_of(&[
-            // 一般的な include! 類のマクロ
+            // Ordinary macros of the include! family
             (r#"include!("x");"#, &[((1, 1), r#"include!("x")"#)]),
             (r#"include_str!("x");"#, &[((1, 1), r#"include_str!("x")"#)]),
             (r#"include_bytes!("x");"#, &[((1, 1), r#"include_bytes!("x")"#)]),
-            // パスを持つ include! 類のマクロ
+            // Macros of the include! family with a path
             (r#"fn f() { ::std::include!("x"); }"#, &[((1, 17), r#"include!("x")"#)]),
             (r#"fn f() { core::include_bytes!("x"); }"#, &[((1, 16), r#"include_bytes!("x")"#)]),
-            // 引数を持つ include! 類のマクロ
+            // Macros of the include! family with arguments
             (r#"fn f() { include_str!("x"); }"#, &[((1, 10), r#"include_str!("x")"#)]),
             (r#"fn f() { include_str!(r"x"); }"#, &[((1, 10), r#"include_str!("x")"#)]),
             (r#"fn f() { include_str!("x",); }"#, &[((1, 10), r#"include_str!("x")"#)]),
             (r#"include!(concat!(env!("OUT_DIR"), "/b.rs"));"#, &[((1, 1), r#"include!(..)"#)]),
-            // `r#` 付き
+            // With `r#`
             (r#"fn f() { r#include_str!("x"); }"#, &[((1, 10), r#"include_str!("x")"#)]),
             (r#"fn f() { std::r#include!("x"); }"#, &[((1, 15), r#"include!("x")"#)]),
-            // 属性内の include! 類のマクロ
+            // Macros of the include! family inside attributes
             (
                 r#"#[doc = include_str!("README.md")] fn f() {}"#,
                 &[((1, 9), r#"include_str!("README.md")"#)],
@@ -502,38 +520,38 @@ mod tests {
         ]);
     }
 
-    // parse: macro の中 (scan_tokens)
+    // parse: inside macros (scan_tokens)
     #[test]
     fn include_inside_macro() {
         check_cases_using_findings_of(&[
-            // マクロ内の include! 類のマクロ
+            // Macros of the include! family inside macros
             (r#"println!("{}", include_str!("x"));"#, &[((1, 16), r#"include_str!("x")"#)]),
             (r#"vec![format!("{}", include_str!("x"))];"#, &[((1, 20), r#"include_str!("x")"#)]),
-            // `r#` 付き
+            // With `r#`
             (r#"println!("{}", r#include_str!("x"));"#, &[((1, 16), r#"include_str!("x")"#)]),
-            // マクロ内の外部mod
+            // External mods inside macros
             (r#"cfg_if! { if #[cfg(unix)] { mod unix; } }"#, &[((1, 29), r#"mod unix;"#)]),
             (r#"m! { pub mod x; }"#, &[((1, 10), r#"mod x;"#)]),
-            // マクロ内のインラインmod
+            // Inline mods inside macros
             (r#"m! {mod x { } }"#, &[]),
-            // macro_rules! 内の外部mod (名前がメタ変数: mod $n;)
+            // External mods inside macro_rules! (the name is a metavariable: mod $n;)
             (r#"macro_rules! m { ($n:ident) => { mod $n; } }"#, &[((1, 34), r#"mod $n;"#)]),
-            // 可視性もメタ変数 ($v mod $n;)
+            // The visibility is a metavariable too ($v mod $n;)
             (
                 r#"macro_rules! m { ($v:vis $n:ident) => { $v mod $n; } }"#,
                 &[((1, 44), r#"mod $n;"#)],
             ),
-            // 繰り返し $( .. )* の中 (Group への再帰)
+            // Inside a repetition $( .. )* (recursion into Groups)
             (
                 r#"macro_rules! m { ($($n:ident),*) => { $(mod $n;)* } }"#,
                 &[((1, 41), r#"mod $n;"#)],
             ),
-            // macro_rules! 内の item フラグメント指定子
+            // An item fragment specifier inside macro_rules!
             (
                 r#"macro_rules! m { ($i:item) => { $i } } m!(mod payload;);"#,
                 &[((1, 43), r#"mod payload;"#)],
             ),
-            // macro_rules! 内の include! 類のマクロ
+            // Macros of the include! family inside macro_rules!
             (
                 r#"macro_rules! m { () => { include_str!("x") } }"#,
                 &[((1, 26), r#"include_str!("x")"#)],
@@ -541,7 +559,7 @@ mod tests {
         ]);
     }
 
-    // parse: 非該当
+    // parse: not reported
     #[test]
     fn not_reported() {
         check_cases_using_findings_of(&[
@@ -554,13 +572,15 @@ mod tests {
         ]);
     }
 
-    // parse: 構文エラーと位置
+    // parse: syntax errors and their locations
     #[test]
     fn syntax_error() {
         check_cases_using_unanalyzable_of(&[
-            // 構文エラーの位置は syn のエラーの span (式が来るべき `;` の位置)
+            // The location of a syntax error is the span of the syn error (the `;` where an
+            // expression should be)
             ("fn f() {\n let x = ;\n}", ((2, 10), "syntax error:")),
-            // 外部 mod があっても，構文エラーなら Parsed ではなく Unanalyzable になる (閉じていない括弧は字句解析の段階で失敗する)
+            // Even with an external mod, a syntax error gives Unanalyzable, not Parsed
+            // (an unclosed bracket fails at the lexing stage)
             ("mod x;\nfn (", ((2, 4), "syntax error:")),
         ]);
     }
@@ -587,8 +607,9 @@ mod tests {
         }
     }
 
-    // load: 一時ファイル
-    /// 上限を1バイト超えると，読み込まずに位置なしの `unanalyzable` になる
+    // load: temporary files
+    /// One byte over the limit gives `unanalyzable` without a location, and the file is not
+    /// analyzed.
     #[test]
     fn load_too_large() {
         let max = usize::try_from(MAX_FILE_BYTES).unwrap();
@@ -596,12 +617,13 @@ mod tests {
 
         assert_eq!(f.rule, Rule::Unanalyzable);
         assert_eq!(f.site, None);
-        // finding の file は src_path (絶対パス) ではなく display_path
+        // The file of a finding is display_path, not src_path (an absolute path)
         assert_eq!(f.file, "build.rs");
         assert!(f.message.contains("exceeds"), "{f:?}");
     }
 
-    /// 上限ちょうどは解析される (境界: `take(MAX + 1)` と `>` の off-by-one を防ぐ)
+    /// A file exactly at the limit is analyzed (boundary: guards against an off-by-one error in
+    /// `take(MAX + 1)` and `>`).
     #[test]
     fn load_exactly_max_size() {
         let max = usize::try_from(MAX_FILE_BYTES).unwrap();
@@ -613,7 +635,7 @@ mod tests {
         assert!(findings.is_empty(), "{findings:?}");
     }
 
-    /// UTF-8 でないものは I/O エラーではなく位置なしの `unanalyzable` になる
+    /// A file that is not UTF-8 gives `unanalyzable` without a location, not an I/O error.
     #[test]
     fn load_not_utf8() {
         let f = load_unanalyzable("not_utf8", &[0xff, 0xfe]);
@@ -624,7 +646,7 @@ mod tests {
         assert!(f.message.contains("UTF-8"), "{f:?}");
     }
 
-    /// load は `Source::new` を通して BOM を除く (位置が BOM の分ずれない)
+    /// load removes the BOM through `Source::new` (the location is not shifted by the BOM).
     #[test]
     fn load_strips_bom() {
         let findings = load_parsed("strips_bom", b"\xEF\xBB\xBFmod x;");
@@ -635,7 +657,7 @@ mod tests {
         assert!(findings[0].message.starts_with("mod x;"), "{:?}", findings[0]);
     }
 
-    /// 読み込みの失敗は Err
+    /// A failure to read is Err.
     #[test]
     fn load_missing_file() {
         let script = script_at(temp_path("missing_file"));

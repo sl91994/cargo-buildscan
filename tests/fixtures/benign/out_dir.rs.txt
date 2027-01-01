@@ -1,4 +1,4 @@
-// 生成したコードを `OUT_DIR` に書き込む
+// Writes generated code to `OUT_DIR`
 use std::{
     env,
     fs::{self, File},
@@ -16,10 +16,10 @@ fn main() -> io::Result<()> {
     let out = out_dir().expect("OUT_DIR is set by cargo");
     fs::create_dir_all(out.join("generated"))?;
 
-    // 内容が `/` で始まっていても，書き込み先ではないため報告されない
+    // The contents start with `/`, but they are not the write destination, so this is not reported
     fs::write(out.join("generated/consts.rs"), "// @generated\npub const ANSWER: u32 = 42;\n")?;
 
-    // `format!` の中のリテラル (`{}/table.rs`) は `/` で始まらない
+    // The literal inside `format!` (`{}/table.rs`) does not start with `/`
     let mut table = File::create(format!("{}/table.rs", out.display()))?;
     writeln!(table, "pub const TABLE: [u8; 2] = [0, 1];")?;
 

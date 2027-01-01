@@ -1,54 +1,57 @@
+//! A file that has been read, and conversion from `Span` to a line and column.
+
 use proc_macro2::LineColumn;
 
-/// 読み込んだ1ファイルを表す構造体
+/// A single file that has been read.
 #[derive(Debug)]
 pub struct Source {
-    /// パッケージルートからの相対パス (区切り文字は `/`)
+    /// Path used for output. Relative to the package root, unless the file is outside it
+    /// (`BuildScript::display_path`).
     pub path: String,
-    /// ファイルの内容．先頭のBOMは除いておく
+    /// Contents of the file, without the leading BOM.
     pub text: String,
-    /// 各行の先頭のバイト位置 (`text` から作る)
+    /// Byte position of the start of each line (built from `text`).
     line_starts: Vec<usize>,
 }
 
-/// `finding` の位置 (いずれも1始まり)
+/// Location of a `finding` (both values are one-based).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Location {
     pub line: usize,
-    /// 文字数で数えた列
+    /// Column, counted in characters.
     pub column: usize,
 }
 
 impl Source {
-    /// 先頭 BOM を除き，行の表を作る
+    /// Removes the leading BOM and builds the line table.
     pub fn new(path: String, mut text: String) -> Self {
-        // rustc / syn と同様，先頭のBOMを1つだけ除く
+        // Remove just one leading BOM, as rustc and syn do
         if text.starts_with('\u{feff}') {
             text.drain(..'\u{feff}'.len_utf8());
         }
 
-        // 先頭の 0 と各 \n の次の位置を集める
+        // Collect the leading 0 and the position after each \n
         let mut line_starts = vec![0];
         line_starts.extend(text.match_indices('\n').map(|(index, _)| index + 1));
 
         Self { path, text, line_starts }
     }
 
-    /// `span` から `finding` の位置を求める．
-    /// - `span` は `self.text` を解析したものに限る
+    /// Returns the location of a `finding` from `span`.
+    /// - `span` must come from parsing `self.text`.
     pub fn location(&self, span: proc_macro2::Span) -> Location {
         let LineColumn { line, column } = span.start();
 
-        // line が1始まり，column は0始まりの文字数なため，1始まりに合わせる
+        // line is one-based, but column is a zero-based character count, so make it one-based
         Location { line, column: column + 1 }
     }
 
-    /// 指定した1始まりの行番号に対応する行のテキストを返す
+    /// Returns the text of the line with the given one-based line number.
     pub fn line_text(&self, line: usize) -> Option<&str> {
         let start = *self.line_starts.get(line.checked_sub(1)?)?;
         let end = self.line_starts.get(line).copied().unwrap_or(self.text.len());
 
-        self.text[start..end].lines().next() // \n を除いて返す
+        self.text[start..end].lines().next() // return it without \n
     }
 }
 
@@ -62,7 +65,8 @@ pub(crate) mod tests {
         Source::new("build.rs".to_owned(), text.to_owned())
     }
 
-    /// `source.text` をトークン化し，名前が `name` の最初の識別子の `span` を返す (グループの中も探す)
+    /// Tokenizes `source.text` and returns the `span` of the first identifier named `name`
+    /// (groups are searched too).
     pub(crate) fn span_of(source: &Source, name: &str) -> Span {
         fn find(stream: TokenStream, name: &str) -> Option<Span> {
             stream.into_iter().find_map(|tree| match tree {
@@ -86,7 +90,8 @@ pub(crate) mod tests {
 
     #[test]
     fn column_counts_chars_not_bytes() {
-        // 日本語は3文字 (9バイト)．バイト数で数えると `Command` の列は22になる
+        // The Japanese text is 3 characters (9 bytes). Counted in bytes, `Command` would be at
+        // column 22
         let src = source("let s = \"日本語\"; Command::new();");
 
         assert_eq!(src.location(span_of(&src, "Command")), Location { line: 1, column: 16 });
@@ -95,7 +100,8 @@ pub(crate) mod tests {
 
     #[test]
     fn multibyte_on_earlier_and_same_line() {
-        // 前の行のマルチバイト文字は後の行の列に影響せず，同じ行では文字数で数える
+        // Multibyte characters on an earlier line do not affect the column, and those on the same
+        // line are counted as characters
         let src = source("// 日本語のコメント\nlet s = \"🦀é\"; target();\n");
 
         assert_eq!(src.location(span_of(&src, "target")), Location { line: 2, column: 15 });
@@ -107,10 +113,10 @@ pub(crate) mod tests {
         let src = source("\u{feff}fn a() {}\r\nfn b() {}");
 
         assert!(!src.text.starts_with('\u{feff}'));
-        // BOM を列に数えない
+        // The BOM is not counted in the column
         assert_eq!(src.location(span_of(&src, "a")), Location { line: 1, column: 4 });
         assert_eq!(src.location(span_of(&src, "b")), Location { line: 2, column: 4 });
-        // スニペットにBOMと \r を含まない
+        // The snippet does not contain the BOM or \r
         assert_eq!(src.line_text(1), Some("fn a() {}"));
         assert_eq!(src.line_text(2), Some("fn b() {}"));
     }
@@ -121,18 +127,19 @@ pub(crate) mod tests {
         assert_eq!(src.text, "\u{feff}fn a() {}");
     }
 
-    /// 行の表から求めた行が `str::lines()` の行と一致する (範囲外の `None` を含む)
+    /// Checks that the lines from the line table match those of `str::lines()` (including `None`
+    /// when out of range).
     #[test]
     fn line_text_matches_str_lines() {
         let cases = [
             "",
             "\n",
-            "a\nbc\nd",       // 末尾に改行がない
-            "a\nbc\nd\n",     // 末尾に改行がある
-            "a\n\n\nb",       // 空行が続く
+            "a\nbc\nd",       // no newline at the end
+            "a\nbc\nd\n",     // newline at the end
+            "a\n\n\nb",       // consecutive empty lines
             "a\r\n\r\nb\r\n", // CRLF
-            "a\r",            // 改行を伴わない `\r` は行の一部
-            "日本\n\n🦀\n",   // 行の途中や境界にマルチバイト文字がある
+            "a\r",            // a `\r` without a newline is part of the line
+            "日本\n\n🦀\n",   // multibyte characters within lines and at line boundaries
         ];
 
         for text in cases {

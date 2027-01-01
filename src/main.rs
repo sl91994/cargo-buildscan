@@ -1,3 +1,5 @@
+//! Entry point of the bin: runs the scan, prints the result, and returns the exit code.
+
 use std::process::ExitCode;
 
 use cargo_buildscan::cli::{self, Command};
@@ -5,6 +7,8 @@ use cargo_buildscan::error::Result;
 use cargo_buildscan::report::human;
 use cargo_buildscan::scan;
 
+/// Exit code for an error in the tool itself. The exit code of a scan (0 or 1) comes from
+/// `ScanResult::exit_code()`.
 const EXIT_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
@@ -17,6 +21,7 @@ fn main() -> ExitCode {
     }
 }
 
+/// Runs the command given by the arguments, and returns the exit code.
 fn run() -> Result<ExitCode> {
     match cli::parse_args(std::env::args_os().skip(1))? {
         Command::Help => {
@@ -39,7 +44,7 @@ fn run() -> Result<ExitCode> {
 mod tests {
     use cargo_buildscan::cli::ScanOpts;
 
-    /// 本リポジトリ自身を `offline: true` でスキャンする
+    /// Scans this repository itself with `offline: true`.
     #[test]
     fn test_scan_self() {
         let opts = ScanOpts {

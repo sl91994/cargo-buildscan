@@ -1,3 +1,5 @@
+//! Pipeline that connects the stages from Resolve to Judge, and the types of its result.
+
 use std::{panic, thread};
 
 use cargo_metadata::{Metadata, camino::Utf8PathBuf};
@@ -14,56 +16,59 @@ use crate::{
     source::Source,
 };
 
-/// build script 1つ分の結果
+/// Result for one build script.
 pub struct ScriptReport {
-    /// build script を持つパッケージの名前
+    /// Name of the package that has the build script.
     pub name: String,
-    /// パッケージのバージョン
+    /// Version of the package.
     pub version: cargo_metadata::semver::Version,
-    /// パッケージの入手元 (crates.io など)．None は path 依存
+    /// Where the package comes from (crates.io and so on). None for a path dependency.
     pub source: Option<cargo_metadata::Source>,
-    /// パッケージルート．path 依存では入手元の代わりに表示する
+    /// Package root. Shown instead of the source for a path dependency.
     pub root: Utf8PathBuf,
-    /// 解析の結果．`status()` と `max_severity()` はここから導出する
+    /// Result of the analysis. `status()` and `max_severity()` are derived from this.
     pub outcome: Outcome,
 }
 
-/// build script 1つの解析の結果
+/// Result of analyzing one build script.
 pub enum Outcome {
-    /// 読み込めた場合の `finding` の一覧 (構文エラーなどの `unanalyzable` も含む)．空なら検出なし
+    /// The `finding`s when the file could be read, including `unanalyzable` (such as syntax errors)
+    /// and those for build-dependencies. Empty if nothing was detected.
     Analyzed(Vec<Finding>),
-    /// 読み込みの失敗の理由 (クレート由来のパスを含むため表示時にエスケープする)
+    /// Reason why reading failed (escaped when shown, because it contains a path from the crate).
     Error(String),
 }
 
-/// build script の分類．`Outcome` から導出し，件数の集計と終了コードに使う
+/// Classification of a build script. Derived from `Outcome`, and used for the counts and the exit
+/// code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Status {
-    /// 報告すべきものは発見されなかった
+    /// Nothing to report was found.
     Recognized,
-    /// 報告すべきものが発見された
+    /// Something to report was found.
     Reported,
-    /// 読み込みの失敗 (I/O エラー)．構文エラーなどは `unanalyzable` として `Reported` になる
+    /// Reading failed (I/O error). Syntax errors and the like are `Reported` as `unanalyzable`.
     Error,
 }
 
 impl ScriptReport {
-    /// `outcome` から導出する
+    /// Derived from `outcome`.
     pub fn status(&self) -> Status {
         match &self.outcome {
             Outcome::Analyzed(findings) => {
-                // finding が無い場合は報告事項無し
+                // Without any finding, there is nothing to report
                 if findings.is_empty() { Status::Recognized } else { Status::Reported }
             }
             Outcome::Error(_) => Status::Error,
         }
     }
 
-    /// 表示順に使用する．finding がなければ None
+    /// Severity of the most severe `finding`. Used for the label in the heading and the display
+    /// order. None if there are no findings or if reading failed.
     pub fn max_severity(&self) -> Option<Severity> {
         match &self.outcome {
             Outcome::Analyzed(findings) => {
-                // Severity は High < Medium < Low の順なため，最も重いものが最小になる
+                // Severity is ordered High < Medium < Low, so the most severe is the minimum
                 findings.iter().map(|finding| finding.rule.severity()).min()
             }
             Outcome::Error(_) => None,
@@ -71,31 +76,32 @@ impl ScriptReport {
     }
 }
 
-/// スキャン全体の結果
+/// Result of the whole scan.
 pub struct ScanResult {
-    /// build script ごとの結果．`resolve::dependencies()` の順で，表示時に並べ替える
+    /// Result for each build script, in the order of `resolve::dependencies()`. Sorted when shown.
     pub scripts: Vec<ScriptReport>,
-    /// proc macro のパッケージ数．解析はせず，件数だけを報告する
+    /// Number of proc macro packages. The proc macros are only counted, not analyzed (if the
+    /// package has a build script, it is analyzed like any other).
     pub proc_macros: usize,
 }
 
-/// 出力の先頭に表示する件数の集計
+/// Counts shown at the top of the output.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Summary {
-    /// build script の総数 (`recognized`，`reported`，`errors` の合計)
+    /// Total number of build scripts (the sum of `recognized`, `reported`, and `errors`).
     pub build_scripts: usize,
-    /// `Status::Recognized` の件数
+    /// Number of `Status::Recognized`.
     pub recognized: usize,
-    /// `Status::Reported` の件数
+    /// Number of `Status::Reported`.
     pub reported: usize,
-    /// `Status::Error` の件数
+    /// Number of `Status::Error`.
     pub errors: usize,
-    /// 解析していない proc macro のパッケージ数
+    /// Number of proc macro packages that were not analyzed.
     pub proc_macros: usize,
 }
 
 impl ScanResult {
-    /// `status` ごとの件数を数える
+    /// Counts the build scripts in each `status`.
     pub fn summary(&self) -> Summary {
         let build_scripts = self.scripts.len();
         let proc_macros = self.proc_macros;
@@ -112,13 +118,14 @@ impl ScanResult {
         Summary { build_scripts, recognized, reported, errors, proc_macros }
     }
 
-    /// `reported` か `error` があれば 1，なければ 0
+    /// Returns 1 if there is any `reported` or `error`, and 0 otherwise.
     pub fn exit_code(&self) -> u8 {
-        if self.scripts.iter().all(|script| script.status() == Status::Recognized) { 0 } else { 1 } // すべて Recognized なら 0
+        if self.scripts.iter().all(|script| script.status() == Status::Recognized) { 0 } else { 1 } // 0 if all are Recognized
     }
 }
 
-/// 読み込みの結果から `finding` を集める (`scan_script()` と `analyze_source()` で共有する)
+/// Collects `finding`s from the result of loading (shared by `scan_script()` and
+/// `analyze_source()`).
 fn analyze(loaded: Loaded) -> Vec<Finding> {
     match loaded {
         Loaded::Parsed { source, file, mut findings } => {
@@ -126,7 +133,7 @@ fn analyze(loaded: Loaded) -> Vec<Finding> {
             findings.extend(names::forbidden_globs(&file, &aliases, &source));
             findings.extend(names::renamed_includes(&file, &source));
 
-            // 別名を照合しきれないと見落としになるため，そのまま報告する
+            // Aliases that cannot be fully matched would cause misses, so report that fact
             if aliases.is_truncated() {
                 findings.push(Finding::without_location(
                     Rule::Unanalyzable,
@@ -143,7 +150,7 @@ fn analyze(loaded: Loaded) -> Vec<Finding> {
     }
 }
 
-/// テキストから `finding` を求める
+/// Returns the `finding`s for the given text.
 pub fn analyze_source(source: Source) -> Vec<Finding> {
     with_large_stack(|| {
         let loaded = load::parse(source);
@@ -151,7 +158,8 @@ pub fn analyze_source(source: Source) -> Vec<Finding> {
     })
 }
 
-/// build script 1つを解析する．読み込みに失敗しても `Outcome::Error` にして返す
+/// Analyzes one build script. A failure to read it becomes `Outcome::Error`, so that the scan can
+/// continue.
 fn scan_script(located: &Located, script: &BuildScript) -> ScriptReport {
     let name = located.package.name.to_string();
     let version = located.package.version.clone();
@@ -170,7 +178,7 @@ fn scan_script(located: &Located, script: &BuildScript) -> ScriptReport {
     ScriptReport { name, version, source, root, outcome }
 }
 
-/// 依存パッケージをすべて調べ，結果を集める
+/// Examines all dependency packages and collects the results.
 pub fn scan_metadata(meta: &Metadata) -> ScanResult {
     let mut proc_macros = 0;
     let mut scripts: Vec<ScriptReport> = Vec::new();
@@ -190,8 +198,8 @@ pub fn scan_metadata(meta: &Metadata) -> ScanResult {
     ScanResult { scripts, proc_macros }
 }
 
-/// 大きいスタックサイズ (`ANALYSIS_STACK_BYTES`) を持つスレッドで `f` を実行し，その結果を返す
-/// - スタックを使い切ると，プロセス全体が abort するため
+/// Runs `f` in a thread with a large stack (`ANALYSIS_STACK_BYTES`) and returns its result.
+/// - This is because the whole process aborts if the stack is exhausted.
 fn with_large_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     thread::scope(|scope| {
         let handle = thread::Builder::new()
@@ -206,7 +214,7 @@ fn with_large_stack<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     })
 }
 
-/// `cargo metadata` を実行してスキャンする．`Err` はツール自体の失敗だけ
+/// Runs `cargo metadata` and scans. `Err` is only for failures of the tool itself.
 pub fn scan(opts: &ScanOpts) -> Result<ScanResult> {
     let meta = resolve::run(opts)?;
     Ok(with_large_stack(|| scan_metadata(&meta)))
@@ -225,14 +233,14 @@ mod tests {
         source::Source,
     };
 
-    /// `(rule の ID, 行)` の一覧にする
+    /// Converts to a list of `(rule ID, line)`.
     fn keys(findings: &[Finding]) -> Vec<(&'static str, usize)> {
         let mut result: Vec<(&'static str, usize)> = Vec::new();
 
         for finding in findings {
             let rule_id = finding.rule.id();
 
-            // 位置有りはその値．位置無しは行0
+            // Use the line if there is a location, or line 0 if not
             let line = finding.site.as_ref().map(|site| site.location.line).unwrap_or(0);
             result.push((rule_id, line));
         }
@@ -240,12 +248,12 @@ mod tests {
         result
     }
 
-    /// 指定したルールの finding を作る (位置なし)
+    /// Creates a finding of the given rule (without a location).
     fn finding(rule: Rule) -> Finding {
         Finding::without_location(rule, "build.rs".to_string(), "".to_string())
     }
 
-    /// 指定した結果を持つ `ScriptReport` を作る
+    /// Creates a `ScriptReport` with the given result.
     fn report(outcome: Outcome) -> ScriptReport {
         ScriptReport {
             name: "buildscan".to_string(),
@@ -256,32 +264,33 @@ mod tests {
         }
     }
 
-    /// `analyze_source()` に関するテスト
+    /// Tests for `analyze_source()`.
     #[test]
     fn test_analyze_source() {
         let aliases: String = (0..63).map(|i| format!("use a{i} as f;")).collect();
         let group = |n: usize| (0..n).map(|i| format!("b{i}")).collect::<Vec<_>>().join(", ");
         let cases: &[(&str, &[(&str, usize)])] = &[
             ("fn main() {}", &[]),
-            // Load，names，Judge の finding がすべて入る
+            // Includes the findings of Load, names, and Judge
             (
                 "mod a;\nuse std::fs::*;\nfn main() { ureq::get(u); }",
                 &[("unanalyzable", 1), ("unanalyzable", 2), ("net", 3)],
             ),
-            // 別名表が judge() に渡っている
+            // The alias table is passed to judge()
             ("use std::process::Command as C;\nfn main() { C::new(\"sh\"); }", &[("spawn", 2)]),
-            // 構文エラーは1件だけ
+            // Only one finding for a syntax error
             ("fn main() { ureq::get(u);", &[("unanalyzable", 1)]),
-            // proc-macro1 型
+            // Like proc-macro1
             (
                 "fn main() {\n    let b = ureq::get(u);\n    let p = env::temp_dir().join(n);\n    fs::write(&p, b);\n    fs::set_permissions(&p, m);\n    Command::new(&p).spawn();\n}",
                 &[("net", 2), ("fs-write", 3), ("set-executable", 5), ("spawn", 6)],
             ),
-            // 識別子の長さ (128 は上限ちょうど)
+            // Identifier length (128 is exactly the limit)
             (&format!("use {}::b;", "a".repeat(128)), &[]),
             (&format!("use {}::b;", "a".repeat(129)), &[("unanalyzable", 1)]),
             (&format!("extern crate {} as f;", "a".repeat(129)), &[("unanalyzable", 1)]),
-            // 別名63個 + グループ import
+            // 63 aliases of `f` + a group import. With 100 items, each name has exactly
+            // MAX_CANDIDATES (64) candidates. With 300 items, the paths exceed MAX_CHAINED_PATHS
             (&format!("{aliases}use f::{{{}}};", group(100)), &[]),
             (&format!("{aliases}use f::{{{}}};", group(300)), &[("unanalyzable", 0)]),
         ];
@@ -292,7 +301,7 @@ mod tests {
         }
     }
 
-    /// 深い入れ子でも abort せず，上限を超えたものは `unanalyzable` になること
+    /// Checks that deep nesting does not abort, and that anything over the limit is `unanalyzable`.
     #[test]
     fn deep_nesting_does_not_overflow() {
         let cases: Vec<(String, &[(&str, usize)])> = vec![
@@ -313,17 +322,18 @@ mod tests {
         }
     }
 
-    /// `include!` 類の改名と別名の打ち切りが，`finding` なしにならないこと
+    /// Checks that renaming the `include!` family, or exceeding the limit on aliases, still results
+    /// in a `finding`.
     #[test]
     fn analyze_source_reports_evasive_aliases() {
-        // 別名の候補の上限を，無関係な候補で埋めてから本物を置く
+        // Fill the candidate limit of an alias with unrelated candidates, then add the real one
         let decoys: String = (0..64).map(|i| format!("use a{i}::x as f; ")).collect();
         let collided =
             format!("{decoys}\nuse std::fs as f;\nfn main() {{ f::write(\"/tmp/x\", b); }}");
 
         let cases: &[(&str, &[(&str, usize)])] = &[
             ("use std::include as inc;\ninc!(\"evil.rs\");", &[("unanalyzable", 1)]),
-            // 改名後の呼び出しがマクロの中にある
+            // The renamed call is inside a macro
             (
                 "use std::include_str as s;\nfn main() { println!(\"{}\", s!(\"x\")); }",
                 &[("unanalyzable", 1)],
@@ -337,7 +347,7 @@ mod tests {
         }
     }
 
-    /// `ScriptReport::status()` と `ScriptReport::max_severity()` に関するテスト
+    /// Tests for `ScriptReport::status()` and `ScriptReport::max_severity()`.
     #[test]
     fn test_status_and_max_severity() {
         let cases = [
@@ -348,7 +358,7 @@ mod tests {
                 Some(Severity::Medium),
             ),
             (
-                // 最も重いものを返す (順序によらない)
+                // Returns the most severe one (regardless of order)
                 Outcome::Analyzed(vec![
                     finding(Rule::Spawn),
                     finding(Rule::Net),
@@ -367,10 +377,10 @@ mod tests {
         }
     }
 
-    /// `summary()` と `exit_code()` に関するテスト
+    /// Tests for `summary()` and `exit_code()`.
     #[test]
     fn test_summary_and_exit_code() {
-        // [(scripts, 期待する Summary, 期待する終了コード)]
+        // [(scripts, expected Summary, expected exit code)]
         let cases: Vec<(Vec<ScriptReport>, Summary, u8)> = vec![
             (
                 vec![],
@@ -413,13 +423,13 @@ mod tests {
         }
     }
 
-    /// `scan_metadata()` に関するテスト
+    /// Tests for `scan_metadata()`.
     #[test]
     fn test_scan_metadata() {
         let temp = env::temp_dir().join(format!("cargo-buildscan-scan-{}", process::id()));
         let clean = temp.join("clean.rs");
         let bad = temp.join("bad.rs");
-        let missing = temp.join("missing/build.rs"); // 作らない
+        let missing = temp.join("missing/build.rs"); // not created
 
         let target = |kind: &str, src_path: &Path| {
             json!({
@@ -449,18 +459,18 @@ mod tests {
             "features": [],
         });
 
-        let lib = Path::new("/lib.rs"); // build script ではないため読み込まれない
+        let lib = Path::new("/lib.rs"); // not loaded, because it is not a build script
         let metadata: Metadata = serde_json::from_value(json!({
             "packages": [
-                // ワークスペースメンバーは対象外
+                // Workspace members are not scanned
                 package("member", vec![target("custom-build", &bad)], vec![]),
-                // build script がなければ build-dependency も調べない
+                // Without a build script, build-dependencies are not checked either
                 package("no-script", vec![target("lib", lib)], vec![reqwest.clone()]),
                 package("macro", vec![target("proc-macro", lib)], vec![]),
                 package("missing", vec![target("custom-build", &missing)], vec![]),
                 package("clean", vec![target("custom-build", &clean)], vec![]),
                 package("bad", vec![target("custom-build", &bad)], vec![reqwest]),
-                // proc macro の件数に数えたうえで，build script も解析する
+                // Counted as a proc macro, and its build script is analyzed too
                 package(
                     "macro-script",
                     vec![target("proc-macro", lib), target("custom-build", &clean)],
@@ -475,11 +485,11 @@ mod tests {
         }))
         .unwrap();
 
-        fs::create_dir(&temp).unwrap(); // 既存なら失敗する
+        fs::create_dir(&temp).unwrap(); // fails if it already exists
         fs::write(&clean, "fn main() {}").unwrap();
         fs::write(&bad, "fn main() { ureq::get(u); }").unwrap();
         let result = scan_metadata(&metadata);
-        // 以降の検査が失敗しても残らないように，先に消す
+        // Remove it first, so that it does not remain if the checks below fail
         fs::remove_dir_all(&temp).unwrap();
 
         let statuses: Vec<(&str, Status)> =
@@ -487,7 +497,7 @@ mod tests {
         assert_eq!(
             statuses,
             [
-                ("missing", Status::Error), // 失敗しても続ける
+                ("missing", Status::Error), // continues even after a failure
                 ("clean", Status::Recognized),
                 ("bad", Status::Reported),
                 ("macro-script", Status::Recognized),
@@ -495,14 +505,14 @@ mod tests {
         );
         assert_eq!(result.proc_macros, 2);
 
-        // 読み込みの失敗の理由は，パスから始まる (後半は OS ごとに異なる)
+        // The reason for a read failure starts with the path (the rest differs by OS)
         assert_eq!(result.scripts[0].root, temp.join("missing"));
         let Outcome::Error(reason) = &result.scripts[0].outcome else {
             panic!("missing should be an error")
         };
         assert!(reason.starts_with("build.rs: "), "{reason}");
 
-        // build script と build-dependency の両方の finding が入る
+        // Includes findings of both the build script and the build-dependency
         let Outcome::Analyzed(findings) = &result.scripts[2].outcome else {
             panic!("bad should be analyzed")
         };

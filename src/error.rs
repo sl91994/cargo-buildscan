@@ -1,18 +1,23 @@
-//! ツール自体のエラー定義 (終了コード 2)
+//! Errors in the tool itself (exit code 2).
 //!
-//! `anyhow` / `thiserror` はどちらも build script を持つため使いません (極力 build script を持つ依存関係を減らす)
+//! `anyhow` and `thiserror` are not used because both have build scripts (dependencies that have
+//! build scripts are kept to a minimum).
 
 use std::fmt;
 
 use crate::report::sanitize::{escape, escape_multiline};
 
+/// `Result` whose error type is `Error` unless specified.
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
+/// Error in the tool itself. A failure to read a build script is not an `Error`, but
+/// `Outcome::Error`.
+/// - `Display` escapes control characters, because the text can contain strings from outside.
 #[derive(Debug)]
 pub enum Error {
-    /// コマンドライン引数の誤り
+    /// Invalid command-line arguments.
     Usage(String),
-    /// `cargo metadata` の起動，実行，出力の解釈失敗
+    /// Failure to start or run `cargo metadata`, or to interpret its output.
     Metadata(cargo_metadata::Error),
 }
 
@@ -55,7 +60,8 @@ impl From<lexopt::Error> for Error {
 mod tests {
     use crate::error::Error;
 
-    /// `Display` が外部由来の制御文字をエスケープし，`cargo metadata` の `stderr` の改行は残すこと
+    /// Checks that `Display` escapes control characters from external sources, and keeps the
+    /// newlines in the `stderr` of `cargo metadata`.
     #[test]
     fn display_escapes_untrusted_text() {
         let cases = [

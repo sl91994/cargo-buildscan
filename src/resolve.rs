@@ -1,13 +1,19 @@
+//! Resolve: runs `cargo metadata` and selects the packages to scan.
+
 use cargo_metadata::{CargoOpt, Metadata, MetadataCommand, Package};
 
 use crate::{cli::ScanOpts, error::Result};
 
-/// `cargo metadata` の実行
+/// Runs `cargo metadata --format-version 1 --all-features` and returns its result.
 ///
-/// - `cargo metadata --format-version 1 --all-features` を `--filter-platform` 無しで実行
+/// - `--filter-platform` is not passed, so that dependencies for every platform are included.
+/// - Build scripts are not run, but cargo starts rustc internally, so a program set as
+///   `rustc-wrapper` in the cargo configuration is executed.
+/// - Downloads dependencies and updates `Cargo.lock` if needed (`offline` prevents the former, and
+///   `locked` the latter).
 pub fn run(opts: &ScanOpts) -> Result<Metadata> {
     let mut cmd = MetadataCommand::new();
-    cmd.env("CARGO_TERM_COLOR", "never"); // 着色無しの出力に設定 (エスケープ処理により壊れるため)
+    cmd.env("CARGO_TERM_COLOR", "never"); // disable colors in the output (escaping would garble them)
 
     if let Some(path) = &opts.manifest_path {
         cmd.manifest_path(path);
@@ -29,7 +35,9 @@ pub fn run(opts: &ScanOpts) -> Result<Metadata> {
     Ok(cmd.exec()?)
 }
 
-/// ワークスペース外の path 依存も source が None になるため，source ではなく ID でメンバーを判定する
+/// Returns the packages to scan: all packages except workspace members.
+/// - Members are identified by ID rather than `source`, because `source` is also None for path
+///   dependencies outside the workspace.
 pub fn dependencies(meta: &Metadata) -> impl Iterator<Item = &Package> {
     meta.packages.iter().filter(|p| !meta.workspace_members.contains(&p.id))
 }
@@ -121,7 +129,8 @@ mod tests {
         assert_eq!(names(dependencies(&meta)), ["serde"]);
     }
 
-    /// ワークスペース外の path 依存も source が None になるため，source ではなく ID でメンバーを判定する
+    /// Members are identified by ID rather than `source`, because `source` is also None for path
+    /// dependencies outside the workspace.
     #[test]
     fn dependencies_keeps_path_dependency_outside_workspace() {
         let meta = metadata(

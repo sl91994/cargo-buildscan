@@ -1,10 +1,10 @@
-// `RUSTC` の版を調べ，対応する機能を `cfg` で有効にする
+// Checks the version of `RUSTC`, and enables supported features with `cfg`
 //
-// `Command::new(rustc)` のように変数を経由すると報告される (DESIGN.md §3.5 の過検出) ため，
-// program の式に直接書く
+// The program is written directly in the expression, because going through a variable, as in
+// `Command::new(rustc)`, is reported (a false positive described in DESIGN.md §2.2)
 use std::{env, process::Command, str};
 
-/// `rustc 1.85.0 (..)` から `85` を得る
+/// Gets `85` from `rustc 1.85.0 (..)`
 fn rustc_minor() -> Option<u32> {
     let output = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .arg("--version")

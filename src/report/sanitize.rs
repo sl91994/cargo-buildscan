@@ -1,18 +1,24 @@
+//! Escaping and truncation of strings for display.
+//!
+//! An attacker can control crate names, paths, and code fragments, so they are escaped to prevent
+//! them from spoofing what the terminal shows.
+
 use std::borrow::Cow;
 
 use crate::config;
 
-/// 制御文字などを `\u{1b}` の形にエスケープする．該当がなければ借用を返す
+/// Escapes control characters and the like in the form `\u{1b}`. Borrows if there is nothing to
+/// escape.
 pub fn escape(s: &str) -> Cow<'_, str> {
     escape_where(s, needs_escape)
 }
 
-/// 改行 (`\n`) だけを残して `escape()` する (複数行の文字列用)
+/// Applies `escape()` but keeps newlines (`\n`) (for multi-line strings).
 pub fn escape_multiline(s: &str) -> Cow<'_, str> {
     escape_where(s, |c| c != '\n' && needs_escape(c))
 }
 
-/// 文字数で `max_chars` に切り詰め，切り詰めたら末尾に `…` を付ける
+/// Truncates to `max_chars` characters, and adds `…` to the end if truncated.
 pub fn truncate(s: &str, max_chars: usize) -> Cow<'_, str> {
     match s.char_indices().nth(max_chars) {
         Some((end, _)) => Cow::Owned(format!("{}…", &s[..end])),
@@ -20,12 +26,13 @@ pub fn truncate(s: &str, max_chars: usize) -> Cow<'_, str> {
     }
 }
 
-/// エスケープが必要な文字か
+/// Whether the character needs to be escaped.
 fn needs_escape(c: char) -> bool {
     c.is_control() || config::ESCAPED_CHARS.iter().any(|range| range.contains(&c))
 }
 
-/// `target` が true を返す文字だけをエスケープする (上の 2 つの `escape()` の共通部分)
+/// Escapes only characters for which `target` returns true (the common part of the two `escape()`
+/// functions above).
 fn escape_where(s: &str, target: impl Fn(char) -> bool) -> Cow<'_, str> {
     let mut escaped = String::new();
     let mut copied_until = 0;
@@ -52,30 +59,32 @@ mod tests {
 
     use crate::report::sanitize::{escape, escape_multiline, truncate};
 
-    /// `escape()` に関するテスト
+    /// Tests for `escape()`.
     #[test]
     fn test_escape() {
         let cases = [
-            ("ureq::get", "ureq::get"), // 普通の文字列は変化しない
+            ("ureq::get", "ureq::get"), // an ordinary string does not change
             ("日本語🦀", "日本語🦀"),
             ("", ""),
             ("\x1b[31mred", r"\u{1b}[31mred"), // ESC
             ("a\rb", r"a\u{d}b"),              // CR
-            ("a\nb\tc", r"a\u{a}b\u{9}c"),     // 短い形 (\n) を使わない
+            ("a\nb\tc", r"a\u{a}b\u{9}c"),     // does not use the short form (\n)
+            // Both ends of three ranges (escaped), and characters just outside them (not escaped)
             ("\u{200A}", "\u{200A}"),
             ("\u{200b}", r"\u{200b}"),
             ("\u{200f}", r"\u{200f}"),
-            ("\u{2010}", "\u{2010}"), // 範囲の両端
+            ("\u{2010}", "\u{2010}"),
             ("\u{2027}", "\u{2027}"),
             ("\u{2028}", r"\u{2028}"),
             ("\u{202e}", r"\u{202e}"),
-            ("\u{202F}", "\u{202F}"), // 範囲の両端
+            ("\u{202F}", "\u{202F}"),
             ("\u{2060}", r"\u{2060}"),
             ("\u{206f}", r"\u{206f}"),
-            ("\u{2070}", "\u{2070}"), // 範囲の両端
+            ("\u{2070}", "\u{2070}"),
+            // The remaining ranges
             ("\u{61c}", r"\u{61c}"),
             ("\u{feff}", r"\u{feff}"),
-            ("\u{e0041}", r"\u{e0041}"), // 残りの範囲
+            ("\u{e0041}", r"\u{e0041}"),
         ];
 
         for (input, want) in cases {
@@ -83,11 +92,11 @@ mod tests {
         }
     }
 
-    /// `truncate()` に関するテスト
+    /// Tests for `truncate()`.
     #[test]
     fn test_truncate() {
         let cases = [
-            ("abc", 3, "abc"), // ちょうどなら `…` 無し
+            ("abc", 3, "abc"), // no `…` if it fits exactly
             ("abcd", 3, "abc…"),
             ("日本語", 2, "日本…"),
             ("🦀🦀", 1, "🦀…"),
@@ -100,14 +109,14 @@ mod tests {
         }
     }
 
-    /// `escape_multiline()` に関するテスト
+    /// Tests for `escape_multiline()`.
     #[test]
     fn test_escape_multiline() {
         let (input, want) = ("error: a\n b\x1b[2J", "error: a\n b\\u{1b}[2J");
         assert_eq!(escape_multiline(input), want)
     }
 
-    /// 変更が不要なら，コピーせずに借用を返すこと
+    /// Checks that a borrow is returned without copying if no change is needed.
     #[test]
     fn test_borrows_when_unchanged() {
         assert!(matches!(escape("abc"), Cow::Borrowed(_)));
@@ -115,7 +124,7 @@ mod tests {
         assert!(matches!(truncate("abc", 3), Cow::Borrowed(_)));
     }
 
-    /// 切り詰めてからエスケープすれば，`\u{1b}` の途中で切れないこと
+    /// Checks that `\u{1b}` is not cut in the middle when truncating before escaping.
     #[test]
     fn test_truncate_then_escape() {
         let binding = truncate("ab\x1b\x1b", 3);

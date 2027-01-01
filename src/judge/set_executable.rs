@@ -1,13 +1,16 @@
+//! The `set-executable` rule. The watched names are in `config::set_executable`.
+
 use crate::{
     config::set_executable::NAMES,
     judge::{Check, Context, PathPos, PathRef, Rule},
     names,
 };
 
-/// `set-executable`: 権限付与を報告するルール
+/// `set-executable`: rule that reports names used to grant execute permission. The value of the
+/// permissions is not examined.
 pub struct SetExecutable;
 impl Check for SetExecutable {
-    /// 名前が `NAMES` にあるパスを，出現位置によらず報告する
+    /// Reports paths whose name is in `NAMES`, regardless of where they appear.
     fn path(&self, cx: &mut Context, path: &PathRef, pos: PathPos) {
         let matched_name = path.last_is(NAMES);
 
@@ -20,7 +23,7 @@ impl Check for SetExecutable {
         }
     }
 
-    /// 名前が `NAMES` にあるメソッド呼び出しを報告する
+    /// Reports method calls whose name is in `NAMES`.
     fn method_call(&self, cx: &mut Context, call: &syn::ExprMethodCall) {
         let method_name = names::ident_name(&call.method);
         let matched_name = NAMES.contains(&method_name.as_str());
@@ -39,7 +42,7 @@ mod tests {
         source::Source,
     };
 
-    /// `src` を `SetExecutable` だけで判定し，`[(列, message)]` を返す
+    /// Judges `src` with `SetExecutable` only, and returns `[(column, message)]`.
     fn set_executable_findings(src: &str) -> Vec<(usize, String)> {
         let mut result: Vec<(usize, String)> = Vec::new();
         let file = syn::parse_file(src).unwrap();
@@ -59,11 +62,11 @@ mod tests {
         result
     }
 
-    /// パスとメソッド呼び出しの該当・非該当
+    /// Paths and method calls that are reported and not reported.
     #[test]
     fn reports_set_executable() {
         let cases: &[(&str, &[(usize, &str)])] = &[
-            // 該当
+            // Reported
             ("fn m() { perms.set_mode(0o755); }", &[(16, "set_mode")]),
             ("fn m() { perms.r#set_mode(0o755); }", &[(16, "set_mode")]),
             ("fn m() { file.set_permissions(perms); }", &[(15, "set_permissions")]),
@@ -80,14 +83,14 @@ mod tests {
                 "use std::fs::set_permissions as sp; fn m() { sp(p, perms); }",
                 &[(14, "use std::fs::set_permissions"), (46, "sp")],
             ),
-            // 非該当
-            ("fn m() { file.set_len(0); }", &[]),  // 別の名前
-            ("fn set_mode() {}", &[]),             // 定義はパスではない
-            ("fn m() { opts.mode(0o755); }", &[]), // v0.1対象外
-            ("fn m() { reset_mode(); }", &[]),     // 部分一致ではない
-            ("fn m() { set_mode::run(); }", &[]),  // 末尾のセグメントではない
-            ("use std::os::unix::fs::PermissionsExt;", &[]), // トレイトの import だけでは報告しない
-            // 過検出: 同名の変数も報告する
+            // Not reported
+            ("fn m() { file.set_len(0); }", &[]), // different name
+            ("fn set_mode() {}", &[]),            // a definition is not a path
+            ("fn m() { opts.mode(0o755); }", &[]), // out of scope for v0.1
+            ("fn m() { reset_mode(); }", &[]),    // not a partial match
+            ("fn m() { set_mode::run(); }", &[]), // not the last segment
+            ("use std::os::unix::fs::PermissionsExt;", &[]), // importing the trait alone is not reported
+            // False positive: a variable with the same name is reported too
             ("fn m() { let set_mode = true; f(set_mode); }", &[(33, "set_mode")]),
         ];
 
