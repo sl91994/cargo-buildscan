@@ -1,0 +1,166 @@
+# Publishes a version to crates.io and creates its GitHub Release when a tag `v<version>` is pushed.
+#
+# crates.io is accessed with Trusted Publishing (a short-lived token obtained through OIDC), so no API
+# token is stored in this repository. crates.io identifies this workflow by its file name and by the
+# environment `release`. If either is renamed, update the crate's settings on crates.io as well.
+#
+# Trusted Publishing cannot create a new crate, so the first version has to be published by hand
+# before its tag is pushed. The publish step is skipped for a version that is already on crates.io.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+# Never cancel a release halfway
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_VERSION: "1.98.1"
+
+# Actions are pinned by commit SHA, and no build cache is used, so that nothing outside this commit can
+# change what is released.
+jobs:
+  verify:
+    name: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # to check that the tag is on main
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+          components: rustfmt, clippy
+
+      - name: Check the tag
+        id: version
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$GITHUB_REF_NAME" != "v$version" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "::error::Tag $GITHUB_REF_NAME is not on main"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch dependencies
+        run: cargo fetch --locked
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Test
+        run: cargo test --locked --all-features
+
+      # Builds the package from the files that will be uploaded
+      - name: Package
+        run: cargo package --locked
+
+      # Exit code 1 only means that some build scripts are reported, so it is not a failure. The result
+      # is shown in the summary, to be read before the release is approved.
+      - name: Self-scan
+        run: |
+          code=0
+          cargo run --locked --quiet -- --locked --offline > scan.txt || code=$?
+          {
+            echo '## Self-scan'
+            echo '```'
+            cat scan.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          [ "$code" -le 1 ]
+
+  publish:
+    name: publish to crates.io
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write # to get a token from crates.io
+    env:
+      VERSION: ${{ needs.verify.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master (2026-12-10)
+        with:
+          toolchain: ${{ env.RUST_VERSION }}
+
+      - name: Check whether the version is already published
+        id: index
+        run: |
+          status=$(curl -sS --retry 3 -o index.json -w '%{http_code}' \
+            https://index.crates.io/ca/rg/cargo-buildscan)
+          case "$status" in
+            200) ;;
+            404)
+              echo "::error::The crate is not on crates.io yet. Publish the first version by hand."
+              exit 1
+              ;;
+            *)
+              echo "::error::crates.io index returned HTTP $status"
+              exit 1
+              ;;
+          esac
+          published=$(jq -s --arg version "$VERSION" 'any(.[]; .vers == $version)' index.json)
+          rm index.json
+          echo "published=$published" >> "$GITHUB_OUTPUT"
+          if [ "$published" = true ]; then
+            echo "::notice::$VERSION is already on crates.io, so publishing is skipped"
+          fi
+
+      - name: Authenticate with crates.io
+        id: auth
+        if: steps.index.outputs.published == 'false'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      # The `verify` job has already built the package. `--no-verify` keeps the build scripts and proc
+      # macros of dependencies from running while the token is available.
+      - name: Publish
+        if: steps.index.outputs.published == 'false'
+        run: cargo publish --locked --no-verify
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+
+  github-release:
+    name: GitHub Release
+    needs: [verify, publish]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # to create the release
+    steps:
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.verify.outputs.version }}
+        run: |
+          args=(--verify-tag --generate-notes --title "v$VERSION")
+          # A version such as 0.2.0-rc.1 is a prerelease
+          case "${VERSION%%+*}" in
+            *-*) args+=(--prerelease) ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" "${args[@]}"
