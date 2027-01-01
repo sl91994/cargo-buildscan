@@ -20,7 +20,10 @@ Fill in every required field. Never include a working payload or a live maliciou
 1. For a new rule or a large change, open an issue first so that the approach can be discussed.
 2. Keep each pull request to one topic.
 3. Fill in the [pull request template](.github/PULL_REQUEST_TEMPLATE.md). Keep every section, and write "None" if one does not apply.
-4. Complete the checklist. If an item is not done, explain why.
+4. If the change affects users (rules, exit codes, output, or the required Rust version), add a line under `Unreleased` in [CHANGELOG.md](CHANGELOG.md).
+5. Complete the checklist. If an item is not done, explain why.
+
+Do not change the version in `Cargo.toml` or add a version heading to `CHANGELOG.md`. Only the maintainer makes releases.
 
 A pull request that does not follow the template may need to be updated before it is reviewed.
 
