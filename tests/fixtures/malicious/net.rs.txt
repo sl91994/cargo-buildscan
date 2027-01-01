@@ -1,0 +1,4 @@
+// 最小の fixture: 既知の HTTP クレートの呼び出し
+fn main() {
+    let _ = ureq::get("https://example.invalid/x").call(); //~ net
+}
