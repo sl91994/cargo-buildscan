@@ -1,11 +1,15 @@
 [package]
 name = "cargo-buildscan"
 version = "0.1.0"
+description = "Statically analyzes the build scripts of dependency crates without running them, and reports operations that deserve review"
 license = "MIT OR Apache-2.0"
 readme = "README.md"
 repository = "https://github.com/sl91994/cargo-buildscan"
+keywords = ["cargo", "security", "build-script"]
 authors = ["sl91994 <112153975+sl91994@users.noreply.github.com>"]
 edition = "2024"
+rust-version = "1.91"
+include = ["/src/**", "/README.md", "/DESIGN.md", "/LICENSE-*"]
 
 [dependencies]
 cargo_metadata = "0.23.1"
