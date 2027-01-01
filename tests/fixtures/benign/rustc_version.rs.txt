@@ -1,0 +1,25 @@
+// `RUSTC` の版を調べ，対応する機能を `cfg` で有効にする
+//
+// `Command::new(rustc)` のように変数を経由すると報告される (DESIGN.md §3.5 の過検出) ため，
+// program の式に直接書く
+use std::{env, process::Command, str};
+
+/// `rustc 1.85.0 (..)` から `85` を得る
+fn rustc_minor() -> Option<u32> {
+    let output = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg("--version")
+        .output()
+        .ok()?;
+    let version = str::from_utf8(&output.stdout).ok()?;
+
+    version.split('.').nth(1)?.parse().ok()
+}
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(example_let_chains)");
+
+    if rustc_minor().is_some_and(|minor| minor >= 88) {
+        println!("cargo:rustc-cfg=example_let_chains");
+    }
+}

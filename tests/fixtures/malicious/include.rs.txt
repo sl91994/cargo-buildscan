@@ -1,0 +1,11 @@
+// `include!` 類．読み込まないため，呼び出しの位置で報告する
+include!("payload.rs"); //~ unanalyzable
+
+const TEXT: &str = include_str!("payload.txt"); //~ unanalyzable
+const BYTES: &[u8] = include_bytes!("payload.bin"); //~ unanalyzable
+
+fn main() {
+    // マクロの引数の中にあるもの
+    println!("{}", include_str!("version.txt")); //~ unanalyzable
+    println!("{} {}", TEXT, BYTES.len());
+}

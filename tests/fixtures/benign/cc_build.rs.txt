@@ -1,0 +1,14 @@
+// `cc` で C のソースをビルドする．インラインの `mod` は外部ファイルではないため，中身を解析する
+mod cargo {
+    /// `path` が変わったときだけ build script を再実行する
+    pub fn rerun_if_changed(path: &str) {
+        println!("cargo:rerun-if-changed={path}");
+    }
+}
+
+fn main() {
+    cargo::rerun_if_changed("build.rs");
+    cargo::rerun_if_changed("src/x.c");
+
+    cc::Build::new().file("src/x.c").include("include").compile("x");
+}
