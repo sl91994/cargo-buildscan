@@ -1,0 +1,24 @@
+// 外部ファイルの `mod`．読み込まないため，宣言の位置で報告する
+mod payload; //~ unanalyzable
+
+// 位置は属性ではなく `mod` の行になる
+#[path = "p.rs"]
+mod p; //~ unanalyzable
+
+// マクロの中身は構文木にならないため，トークン列から探す
+cfg_if::cfg_if! {
+    if #[cfg(unix)] {
+        mod imp_unix; //~ unanalyzable
+    } else {
+        mod imp_other; //~ unanalyzable
+    }
+}
+
+fn main() {
+    #[path = "inner.rs"]
+    mod inner; //~ unanalyzable
+
+    payload::run();
+    p::run();
+    inner::run();
+}

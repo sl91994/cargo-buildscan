@@ -1,0 +1,5 @@
+// 閉じていない括弧．構文木を作れないため，`net` は出ず `unanalyzable` が1件だけになる
+// 位置は `(` の行ではなく，対応しない `}` の行になる
+fn main() {
+    let _ = ureq::get("https://example.invalid/x";
+} //~ unanalyzable

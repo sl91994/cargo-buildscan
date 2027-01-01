@@ -1,0 +1,17 @@
+// 名前を変えたり，呼び出し以外の形で使ったりする軽い回避．プロセスは起動しない
+use std::env::temp_dir as t; //~ fs-write
+use std::process::Command;
+use std::process::Command as C;
+
+fn main() {
+    // `use` の別名
+    let _ = C::new("example"); //~ spawn
+    let _ = t().join("example"); //~ fs-write
+
+    // 型を `<>` で囲む
+    let _ = <Command>::new("example"); //~ spawn
+
+    // 関数を値として取り出す．変数経由の呼び出しは追わず，取り出した行で報告する
+    let f = Command::new; //~ spawn
+    let _ = f("example");
+}

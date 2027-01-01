@@ -1,0 +1,29 @@
+// 生成したコードを `OUT_DIR` に書き込む
+use std::{
+    env,
+    fs::{self, File},
+    io::{self, Write},
+    path::PathBuf,
+};
+
+fn out_dir() -> Option<PathBuf> {
+    Some(PathBuf::from(env::var_os("OUT_DIR")?))
+}
+
+fn main() -> io::Result<()> {
+    println!("cargo:rerun-if-changed=build.rs");
+
+    let out = out_dir().expect("OUT_DIR is set by cargo");
+    fs::create_dir_all(out.join("generated"))?;
+
+    // 内容が `/` で始まっていても，書き込み先ではないため報告されない
+    fs::write(out.join("generated/consts.rs"), "// @generated\npub const ANSWER: u32 = 42;\n")?;
+
+    // `format!` の中のリテラル (`{}/table.rs`) は `/` で始まらない
+    let mut table = File::create(format!("{}/table.rs", out.display()))?;
+    writeln!(table, "pub const TABLE: [u8; 2] = [0, 1];")?;
+
+    fs::copy("src/template.rs", out.join("template.rs"))?;
+
+    Ok(())
+}

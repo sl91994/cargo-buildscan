@@ -1,0 +1,21 @@
+// cargo が渡す環境変数を読み，`cargo:` の指示を出力する
+use std::env;
+
+fn main() {
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rustc-check-cfg=cfg(example_unix, example_64bit, example_std)");
+
+    let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if matches!(os.as_str(), "linux" | "macos") {
+        println!("cargo:rustc-cfg=example_unix");
+    }
+
+    let width = env::var("CARGO_CFG_TARGET_POINTER_WIDTH").unwrap_or_default();
+    if width == "64" {
+        println!("cargo:rustc-cfg=example_64bit");
+    }
+
+    if env::var_os("CARGO_FEATURE_STD").is_some() {
+        println!("cargo:rustc-cfg=example_std");
+    }
+}
