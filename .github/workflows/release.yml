@@ -6,6 +6,8 @@
 #
 # Trusted Publishing cannot create a new crate, so the first version has to be published by hand
 # before its tag is pushed. The publish step is skipped for a version that is already on crates.io.
+#
+# The release notes are the section of the version in CHANGELOG.md.
 name: Release
 
 on:
@@ -33,6 +35,7 @@ jobs:
       contents: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      notes: ${{ steps.notes.outputs.notes }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,6 +61,29 @@ jobs:
             exit 1
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Takes the lines from `## [<version>]` to the next `## `, without the link definitions at the
+      # end of the file
+      - name: Get the release notes
+        id: notes
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          notes=$(awk -v heading="## [$VERSION]" '
+            /^## / { found = (index($0, heading) == 1); next }
+            /^\[[^]]+\]: / { next }
+            found
+          ' CHANGELOG.md)
+          if [ -z "${notes//[[:space:]]/}" ]; then
+            echo "::error::CHANGELOG.md has no notes for version $VERSION"
+            exit 1
+          fi
+          delimiter=$(uuidgen)
+          {
+            echo "notes<<$delimiter"
+            echo "$notes"
+            echo "$delimiter"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Fetch dependencies
         run: cargo fetch --locked
@@ -157,8 +183,9 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ needs.verify.outputs.version }}
+          NOTES: ${{ needs.verify.outputs.notes }}
         run: |
-          args=(--verify-tag --generate-notes --title "v$VERSION")
+          args=(--verify-tag --title "v$VERSION" --notes "$NOTES")
           # A version such as 0.2.0-rc.1 is a prerelease
           case "${VERSION%%+*}" in
             *-*) args+=(--prerelease) ;;
