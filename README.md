@@ -60,7 +60,13 @@ buildscan does not examine bundled executables or scripts, so we recommend using
 
 ### Installation
 
-Run this in a directory where you have cloned this repository.
+Rust 1.91 or later is required.
+
+```sh
+cargo install --locked cargo-buildscan
+```
+
+To install from source, run this in a directory where you have cloned this repository.
 
 ```sh
 cargo install --locked --path .
