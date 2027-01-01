@@ -1,0 +1,60 @@
+name: Bug report
+description: A crash, a wrong exit code, broken output, or an error in the documentation
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please write in English.
+        If an operation was missed or reported by mistake, use the **Feature request** form instead.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe what happened and what you expected instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Include the exact command and, if possible, a minimal `Cargo.toml` or build script.
+      placeholder: |
+        1. Create a project with ...
+        2. Run `cargo buildscan --offline`
+    validations:
+      required: true
+
+  - type: textarea
+    id: output
+    attributes:
+      label: Output
+      description: Paste the full output and the exit code. Remove private paths and crate names.
+      render: text
+
+  - type: input
+    id: version
+    attributes:
+      label: cargo-buildscan version
+      description: Output of `cargo buildscan --version`, and the commit hash if you built it from source.
+      placeholder: cargo-buildscan 0.1.0 (545704a)
+    validations:
+      required: true
+
+  - type: input
+    id: cargo-version
+    attributes:
+      label: Cargo version
+      description: Output of `cargo --version`.
+    validations:
+      required: true
+
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      placeholder: Ubuntu 24.04 (x86_64)
+    validations:
+      required: true
