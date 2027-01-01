@@ -1,0 +1,38 @@
+name: Feature request
+description: A new rule, a missed or mistaken detection, an option, an output format, or other improvement
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please write in English.
+        [DESIGN.md](https://github.com/sl91994/cargo-buildscan/blob/main/DESIGN.md) describes what the current version does, and its known limitations.
+        Features under consideration for later versions are listed in the note at the top of [README.md](https://github.com/sl91994/cargo-buildscan/blob/main/README.md).
+
+        **Do not paste a working payload or a live malicious URL.** Use `example.invalid` instead.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: |
+        What are you trying to do, and what makes it difficult today?
+        For a missed or mistaken detection, include the smallest `build.rs` that shows it, the lines that cargo-buildscan printed, and the output of `cargo buildscan --version`.
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: |
+        Describe the behavior you would like. Show example input and output if you can.
+        For a new rule, include what it should report, what it should not report, and how often legitimate build scripts would match.
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives
+      description: Other approaches or existing tools you considered.

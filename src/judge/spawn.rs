@@ -1,3 +1,5 @@
+//! The `spawn` rule. The watched names and the allowed programs are in `config::spawn`.
+
 use crate::{
     config::spawn::{
         ALLOWED_PROGRAM_ENVS, ALLOWED_PROGRAM_LITERALS, ENV_READ_FNS, FNS, PASSTHROUGH_FNS,
@@ -5,10 +7,10 @@ use crate::{
     judge::{Check, Context, PathPos, PathRef, Rule},
 };
 
-/// `spawn`: 子プロセスの使用を報告するルール
+/// `spawn`: rule that reports starting a process that cannot be determined to be rustc.
 pub struct Spawn;
 impl Check for Spawn {
-    /// `PathPos::Value` で `FNS` に一致すれば報告する
+    /// Reports a match with `FNS` at `PathPos::Value`.
     fn path(&self, cx: &mut Context, path: &PathRef, pos: PathPos) {
         if pos == PathPos::Value {
             let matched_fns = path.ends_with_any(FNS);
@@ -18,15 +20,16 @@ impl Check for Spawn {
             }
         }
     }
-    /// `FNS` に一致すれば第1引数を `is_allowed_program()` で検査し，許可できなければ報告する
+    /// On a match with `FNS`, checks the first argument with `is_allowed_program()`, and reports it
+    /// if it is not allowed.
     fn call(&self, cx: &mut Context, callee: &PathRef, call: &syn::ExprCall) {
         if !callee.ends_with_any(FNS) {
-            return; // 監視対象ではない
+            return; // not watched
         }
 
         let program = call.args.first();
         if program.is_some_and(|arg| is_allowed_program(arg, cx)) {
-            return; // rustc の起動と判定した
+            return; // determined to start rustc
         }
 
         let message = match program.and_then(str_literal) {
@@ -38,11 +41,13 @@ impl Check for Spawn {
     }
 }
 
-/// program の式が rustc の起動と判定できるか
+/// Whether the program expression can be determined to start rustc.
+/// - For a method call, only the receiver and the arguments are checked, not the method name
+///   (`"rustc".anything()` is also allowed).
 fn is_allowed_program(expr: &syn::Expr, cx: &Context) -> bool {
     match expr {
         syn::Expr::Lit(_) => {
-            // Lit::Str の文字列，かつ許可リテラルにある
+            // A Lit::Str string that is one of the allowed literals
             str_literal(expr)
                 .is_some_and(|value| ALLOWED_PROGRAM_LITERALS.contains(&value.as_str()))
         }
@@ -51,47 +56,48 @@ fn is_allowed_program(expr: &syn::Expr, cx: &Context) -> bool {
         syn::Expr::Paren(expr_paren) => is_allowed_program(&expr_paren.expr, cx),
         syn::Expr::Group(expr_group) => is_allowed_program(&expr_group.expr, cx),
         syn::Expr::Unary(expr_unary) => {
-            // UnOp::Deref のときだけ中身を再帰する
+            // Recurse into the inside only for UnOp::Deref
             matches!(expr_unary.op, syn::UnOp::Deref(_)) && is_allowed_program(&expr_unary.expr, cx)
         }
         syn::Expr::MethodCall(expr_method_call) => {
-            // レシーバと全引数を再帰する
+            // Recurse into the receiver and all arguments
             is_allowed_program(&expr_method_call.receiver, cx)
                 && expr_method_call.args.iter().all(|arg| is_allowed_program(arg, cx))
         }
         syn::Expr::Closure(expr_closure) => {
-            // クロージャの body を再帰する
+            // Recurse into the body of the closure
             is_allowed_program(&expr_closure.body, cx)
         }
         syn::Expr::Call(expr_call) => is_allowed_call(expr_call, cx),
         syn::Expr::Path(expr_path) => {
-            // PASSTHROUGH_FNS に一致する (変数は不一致)
+            // Matches PASSTHROUGH_FNS (variables do not match)
             let path = cx.path_ref(expr_path.qself.as_ref(), &expr_path.path);
             path.ends_with_any(PASSTHROUGH_FNS)
         }
-        _ => false, // 不明な形は許可せず報告する
+        _ => false, // unknown forms are not allowed and are reported
     }
 }
 
-/// 関数呼び出しが rustc の program を返すと判定できるか
-/// - 例: `env::var("RUSTC")` -> `true`，`env::var("CC")` -> `false`
+/// Whether a function call can be determined to return the rustc program.
+/// - Example: `env::var("RUSTC")` -> `true`, `env::var("CC")` -> `false`
 fn is_allowed_call(call: &syn::ExprCall, cx: &Context) -> bool {
-    // 関数側がパスでなければ不許可 ((f)(x) など)
+    // Not allowed if the function side is not a path (such as (f)(x))
     let syn::Expr::Path(func) = &*call.func else { return false };
     let callee = cx.path_ref(func.qself.as_ref(), &func.path);
 
-    // 環境変数の読み取り: 引数が1つで，許可された名前の関数とリテラルか
+    // Reading an environment variable: 1 argument, with an allowed function name and literal
     if callee.ends_with_any(ENV_READ_FNS) {
         return call.args.len() == 1
             && str_literal(&call.args[0])
                 .is_some_and(|name| ALLOWED_PROGRAM_ENVS.contains(&name.as_str()));
     }
 
-    // 引数をそのまま包む関数: 全ての引数が許可されるか．それ以外の関数は不許可
+    // Functions that just wrap their arguments: all arguments must be allowed. Other functions are
+    // not allowed
     callee.ends_with_any(PASSTHROUGH_FNS) && call.args.iter().all(|arg| is_allowed_program(arg, cx))
 }
 
-/// 式が文字列リテラルなら，その値を返す (`"git"` -> `Some("git")`)
+/// Returns the value if the expression is a string literal (`"git"` -> `Some("git")`).
 fn str_literal(expr: &syn::Expr) -> Option<String> {
     match expr {
         syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(lit_str), .. }) => Some(lit_str.value()),
@@ -105,16 +111,16 @@ mod tests {
 
     use super::*;
 
-    /// 式 `src` を `is_allowed_program()` で判定する
+    /// Judges the expression `src` with `is_allowed_program()`.
     fn is_allowed(src: &str) -> bool {
         let expr = syn::parse_str::<syn::Expr>(src).unwrap();
-        let aliases = Aliases::default(); // 別名なし
+        let aliases = Aliases::default(); // no aliases
         let source = Source::new("build.rs".to_string(), src.to_string());
         let cx = Context { source: &source, aliases: &aliases, findings: Vec::new() };
         is_allowed_program(&expr, &cx)
     }
 
-    /// `src` を `Spawn` だけで判定し，`[(列, message)]` を返す
+    /// Judges `src` with `Spawn` only, and returns `[(column, message)]`.
     fn spawn_findings(src: &str) -> Vec<(usize, String)> {
         let mut result: Vec<(usize, String)> = Vec::new();
         let file = syn::parse_file(src).unwrap();
@@ -134,45 +140,45 @@ mod tests {
         result
     }
 
-    /// `is_allowed_program()` に関するテスト
+    /// Tests for `is_allowed_program()`.
     #[test]
     fn test_is_allowed_program() {
         let cases: &[(&str, bool)] = &[
-            // 許可
+            // Allowed
             (r#""rustc""#, true),
-            (r#"("rustc")"#, true),                    // 括弧
+            (r#"("rustc")"#, true),                    // parentheses
             (r#"env::var("RUSTC")?"#, true),           // `?`
-            (r#"&*env::var("RUSTC").unwrap()"#, true), // 参照・参照外し
+            (r#"&*env::var("RUSTC").unwrap()"#, true), // reference and dereference
             (r#"env::var_os("RUSTC_WRAPPER").unwrap()"#, true),
             (r#"env::var_os("RUSTC_WORKSPACE_WRAPPER").unwrap()"#, true),
-            (r#"env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())"#, true), // クロージャ
-            (r#"env::var_os("RUSTC").map(PathBuf::from).unwrap()"#, true), // 関数を値として渡す
+            (r#"env::var_os("RUSTC").unwrap_or_else(|| "rustc".into())"#, true), // closure
+            (r#"env::var_os("RUSTC").map(PathBuf::from).unwrap()"#, true), // function passed as a value
             (r#"env::var("RUSTC").unwrap_or(String::from("rustc"))"#, true),
             (r#"<OsString>::from("rustc")"#, true),
             (r#"Some("rustc").unwrap()"#, true),
             (r#"Ok(env::var("RUSTC")?)"#, true),
-            // 不許可: リテラル
+            // Not allowed: literals
             (r#""git""#, false),
-            (r#"b"rustc""#, false), // 文字列リテラルではない
-            // 不許可: 変数，フィールド，マクロ
+            (r#"b"rustc""#, false), // not a string literal
+            // Not allowed: variables, fields, macros
             ("rustc", false),
-            ("from", false), // `PathBuf::from` の末尾だけでは一致しない
+            ("from", false), // the end of `PathBuf::from` alone does not match
             ("self.rustc", false),
             (r#"format!("rustc")"#, false),
-            // 不許可: 関数呼び出し
-            (r#"cargo_env_var("RUSTC")"#, false), // ヘルパー関数
-            (r#"(f)("rustc")"#, false),           // 関数側がパスではない
-            (r#"evil::var("RUSTC")"#, false),     // `env::var` ではない
+            // Not allowed: function calls
+            (r#"cargo_env_var("RUSTC")"#, false), // helper function
+            (r#"(f)("rustc")"#, false),           // the function side is not a path
+            (r#"evil::var("RUSTC")"#, false),     // not `env::var`
             (r#"env::var("CC")"#, false),
-            (r#"env::var("rustc")"#, false), // 環境変数の名前であり，program ではない
-            ("env::var(name)", false),       // 名前がリテラルではない
+            (r#"env::var("rustc")"#, false), // the name of an environment variable, not a program
+            ("env::var(name)", false),       // the name is not a literal
             (r#"String::from("sh")"#, false),
-            // 不許可: メソッド呼び出し
-            (r#""sh".to_string()"#, false), // レシーバ
-            (r#"env::var("RUSTC").unwrap_or("sh".into())"#, false), // 引数
-            (r#""rustc".replace("rustc", "sh")"#, false), // 2番目の引数
-            (r#"env::var("RUSTC").map(|_| "sh")"#, false), // クロージャの本体
-            // 過検出: rustc の起動だが許可しない
+            // Not allowed: method calls
+            (r#""sh".to_string()"#, false), // receiver
+            (r#"env::var("RUSTC").unwrap_or("sh".into())"#, false), // argument
+            (r#""rustc".replace("rustc", "sh")"#, false), // second argument
+            (r#"env::var("RUSTC").map(|_| "sh")"#, false), // body of the closure
+            // False positive: starts rustc, but is not allowed
             (r#"env::var("RUSTC").expect("RUSTC is not set")"#, false),
             (r#"env::var_os("RUSTC").unwrap_or_else(|| { "rustc".into() })"#, false),
         ];
@@ -182,15 +188,15 @@ mod tests {
         }
     }
 
-    /// パスと子プロセス呼び出しの該当・非該当
+    /// Paths and child process calls that are reported and not reported.
     #[test]
     fn reports_spawn() {
         let cases: &[(&str, &[(usize, &str)])] = &[
-            // 該当: 呼び出し
+            // Reported: calls
             (r#"fn m() { Command::new("git"); }"#, &[(10, r#"Command::new("git")"#)]),
-            (r#"fn m() { Command::new("a\"b"); }"#, &[(10, r#"Command::new("a\"b")"#)]), // 引用符のエスケープ
+            (r#"fn m() { Command::new("a\"b"); }"#, &[(10, r#"Command::new("a\"b")"#)]), // escaping of quotes
             ("fn m() { Command::new(x); }", &[(10, "Command::new (program is not rustc)")]),
-            ("fn m() { Command::new(); }", &[(10, "Command::new (program is not rustc)")]), // 引数なし
+            ("fn m() { Command::new(); }", &[(10, "Command::new (program is not rustc)")]), // no arguments
             (
                 r#"use std::process::Command as C; fn m() { C::new("sh"); }"#,
                 &[(42, r#"C::new("sh")"#)],
@@ -200,21 +206,21 @@ mod tests {
                 r#"fn m() { tokio::process::Command::new("sh"); }"#,
                 &[(10, r#"tokio::process::Command::new("sh")"#)],
             ),
-            // 該当: 値としての出現
+            // Reported: appears as a value
             ("fn m() { let f = Command::new; }", &[(18, "Command::new (used as a value)")]),
             ("fn m() { x.map(Command::new); }", &[(16, "Command::new (used as a value)")]),
-            // 過検出: 変数はたどらない
+            // False positive: variables are not followed
             (
                 r#"fn m() { let rustc = env::var("RUSTC")?; Command::new(rustc); }"#,
                 &[(42, "Command::new (program is not rustc)")],
             ),
-            // 非該当
-            (r#"fn m() { Command::new("rustc").arg("git").spawn(); }"#, &[]), // program だけを見る
-            (r#"use std::env::var_os as v; fn m() { Command::new(v("RUSTC")?); }"#, &[]), // 別名
-            ("use std::process::Command; fn f(c: Command) {}", &[]),          // use と型
-            ("fn m() { Vec::new(); }", &[]),                                  // 別の型の new
+            // Not reported
+            (r#"fn m() { Command::new("rustc").arg("git").spawn(); }"#, &[]), // only the program is checked
+            (r#"use std::env::var_os as v; fn m() { Command::new(v("RUSTC")?); }"#, &[]), // alias
+            ("use std::process::Command; fn f(c: Command) {}", &[]),          // use and type
+            ("fn m() { Vec::new(); }", &[]),                                  // new of another type
             ("fn m() { x.unwrap_or_else(String::new); }", &[]),
-            (r#"fn m() { println!("{:?}", Command::new("sh")); }"#, &[]), // マクロの中は解析しない
+            (r#"fn m() { println!("{:?}", Command::new("sh")); }"#, &[]), // macro contents are not analyzed
         ];
 
         for (src, want) in cases {

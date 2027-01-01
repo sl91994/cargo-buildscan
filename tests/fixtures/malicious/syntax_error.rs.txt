@@ -1,5 +1,6 @@
-// 閉じていない括弧．構文木を作れないため，`net` は出ず `unanalyzable` が1件だけになる
-// 位置は `(` の行ではなく，対応しない `}` の行になる
+// Unclosed parenthesis. No syntax tree can be built, so there is only one `unanalyzable` and no
+// `net`
+// The location is the line of the unmatched `}`, not the line of `(`
 fn main() {
     let _ = ureq::get("https://example.invalid/x";
 } //~ unanalyzable

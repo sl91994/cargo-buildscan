@@ -1,6 +1,6 @@
-//! cargo-buildscan の内部実装
+//! Internal implementation of cargo-buildscan.
 //!
-//! bin から使うためのものであり，APIの安定性は保証しません
+//! This is for use by the bin and the tests. The API is not guaranteed to be stable.
 
 #[doc(hidden)]
 pub mod error;

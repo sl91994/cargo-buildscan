@@ -1,12 +1,13 @@
-//! fixture テスト
+//! Fixture tests.
 //!
-//! `tests/fixtures/<分類>/*.rs.txt` を1つずつ build script のルートファイルとして解析し，
-//! ファイル内のマーカーに書いた期待値と比較する
+//! Analyzes each `tests/fixtures/<category>/*.rs.txt` as the root file of a build script, and
+//! compares the result with the expected values written in markers in the file.
 //!
-//! - `//~ net spawn`: その行に `net` と `spawn` が1件ずつ出る (同じ rule が2件なら `//~ net net`)
-//! - `//~? unanalyzable`: 位置なしの `unanalyzable` が1件出る (どの行に書いてもよい)
+//! - `//~ net spawn`: one `net` and one `spawn` on that line (`//~ net net` for two of the same
+//!   rule)
+//! - `//~? unanalyzable`: one `unanalyzable` without a location (may be written on any line)
 //!
-//! 分類は `benign` (`finding` が0件) と `malicious` (1件以上) の2つ
+//! There are two categories: `benign` (0 `finding`s) and `malicious` (1 or more).
 
 use std::{
     fs,
@@ -15,16 +16,17 @@ use std::{
 
 use cargo_buildscan::{judge::Finding, scan::analyze_source, source::Source};
 
-/// (行, rule の ID)．位置なしの finding は行 0
+/// (line, rule ID). A finding without a location is on line 0.
 type Key = (usize, String);
 
-/// 期待する `finding` を書くコメントの印
+/// Mark of a comment that gives the expected `finding`s.
 const MARKER: &str = "//~";
 
-/// fixture の拡張子．誤ってビルドされないように `.rs` にはしない
+/// Extension of fixtures. Not `.rs`, so that they are not built by mistake.
 const EXTENSION: &str = ".rs.txt";
 
-/// `//~ rule1 rule2` (その行) と `//~? rule` (位置なし) を読み，ソートして返す
+/// Reads `//~ rule1 rule2` (on that line) and `//~? rule` (without a location), and returns them
+/// sorted.
 fn expectations(text: &str) -> Vec<Key> {
     let mut keys: Vec<Key> = Vec::new();
 
@@ -33,7 +35,7 @@ fn expectations(text: &str) -> Vec<Key> {
 
         let (line, rules) = match marked.strip_prefix('?') {
             Some(rules) => (0, rules),
-            None => (index + 1, marked), // Location::line に合わせて1始まりにする
+            None => (index + 1, marked), // make it one-based, to match Location::line
         };
 
         keys.extend(rules.split_whitespace().map(|rule| (line, rule.to_string())));
@@ -43,12 +45,12 @@ fn expectations(text: &str) -> Vec<Key> {
     keys
 }
 
-/// `finding` の行．位置なしは 0
+/// Line of a `finding`. 0 if it has no location.
 fn line_of(finding: &Finding) -> usize {
     finding.site.as_ref().map_or(0, |site| site.location.line)
 }
 
-/// `finding` を `Key` に変換し，ソートして返す
+/// Converts `finding`s to `Key`s and returns them sorted.
 fn actual(findings: &[Finding]) -> Vec<Key> {
     let mut keys: Vec<Key> =
         findings.iter().map(|finding| (line_of(finding), finding.rule.id().to_string())).collect();
@@ -57,7 +59,8 @@ fn actual(findings: &[Finding]) -> Vec<Key> {
     keys
 }
 
-/// fixture のテキストを解析して期待値と比較し，不一致なら説明を返す
+/// Analyzes the text of a fixture, compares it with the expected values, and returns an explanation
+/// if they do not match.
 fn compare(category: &str, file_name: &str, text: &str) -> Option<String> {
     let has_marker = text.contains(MARKER);
 
@@ -65,7 +68,7 @@ fn compare(category: &str, file_name: &str, text: &str) -> Option<String> {
         "benign" if has_marker => {
             return Some(format!("benign fixture must not contain `{MARKER}`"));
         }
-        // 期待値の書き忘れと検出漏れが重なると，0件どうしで一致してしまうため
+        // If a forgotten marker coincides with a missed detection, both would be 0 and would match
         "malicious" if !has_marker => {
             return Some(format!("malicious fixture must contain `{MARKER}`"));
         }
@@ -76,7 +79,7 @@ fn compare(category: &str, file_name: &str, text: &str) -> Option<String> {
     let findings = analyze_source(Source::new(file_name.to_string(), text.to_string()));
     let (want, got) = (expectations(text), actual(&findings));
 
-    // ソート済みの Vec を比べるため，同じ行に同じ rule が重複した場合も検出する
+    // Sorted Vecs are compared, so duplicates of the same rule on the same line are also detected
     if want == got {
         return None;
     }
@@ -90,11 +93,11 @@ fn compare(category: &str, file_name: &str, text: &str) -> Option<String> {
     Some(report)
 }
 
-/// 1ファイルを検査し，不一致なら説明を返す
+/// Checks one file, and returns an explanation if it does not match.
 fn check(category: &str, path: &Path) -> Option<String> {
     let file_name = path.file_name().unwrap_or_default().to_string_lossy();
 
-    // 無視すると，拡張子を誤った fixture が検査されないまま通ってしまう
+    // If this were ignored, a fixture with the wrong extension would pass without being checked
     let mismatch = if !file_name.ends_with(EXTENSION) {
         Some(format!("file name must end with `{EXTENSION}`"))
     } else {
@@ -107,7 +110,7 @@ fn check(category: &str, path: &Path) -> Option<String> {
     mismatch.map(|reason| format!("{category}/{file_name}\n  {reason}"))
 }
 
-/// `dir` の直下のパスをソートして返す (`read_dir()` の順序は不定のため)
+/// Returns the paths directly under `dir`, sorted (the order of `read_dir()` is not defined).
 fn entries(dir: &Path) -> Vec<PathBuf> {
     let read_dir = fs::read_dir(dir).unwrap_or_else(|err| panic!("{}: {err}", dir.display()));
 
@@ -119,7 +122,7 @@ fn entries(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// すべての fixture を検査し，不一致をまとめて報告する
+/// Checks all fixtures and reports the mismatches together.
 #[test]
 fn fixtures() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
@@ -135,7 +138,7 @@ fn fixtures() {
         }
     }
 
-    // パスの誤りなどで，1件も検査せずに通ることを防ぐ
+    // Guards against passing without checking any file, for example because of a wrong path
     assert!(count > 0, "no fixtures found in {}", root.display());
     assert!(
         failures.is_empty(),
@@ -145,20 +148,20 @@ fn fixtures() {
     );
 }
 
-/// `expectations()` に関するテスト
+/// Tests for `expectations()`.
 #[test]
 fn test_expectations() {
     let cases: &[(&str, &[(usize, &str)])] = &[
         ("fn main() {}", &[]),
         ("a\nb //~ net", &[(2, "net")]),
-        // ソートして返す
+        // Returned sorted
         ("a //~ spawn net", &[(1, "net"), (1, "spawn")]),
-        // 重複を残す
+        // Duplicates are kept
         ("a //~ net net", &[(1, "net"), (1, "net")]),
-        // 位置なしは行 0
+        // Without a location, the line is 0
         ("a //~ net\n//~? unanalyzable", &[(0, "unanalyzable"), (1, "net")]),
         ("a //~ net\r\nb //~ spawn\r\n", &[(1, "net"), (2, "spawn")]),
-        // URL と通常のコメントはマーカーではない
+        // URLs and ordinary comments are not markers
         ("get(\"https://example.invalid/~x\"); // net", &[]),
     ];
 
@@ -168,17 +171,17 @@ fn test_expectations() {
     }
 }
 
-/// `compare()` が不一致を見逃さないこと
+/// Checks that `compare()` does not overlook mismatches.
 #[test]
 fn test_compare() {
-    // [(分類, テキスト, 説明に含まれる文字列 (一致するなら None))]
+    // [(category, text, string contained in the explanation (None if they match))]
     let cases: &[(&str, &str, Option<&str>)] = &[
         ("benign", "fn main() {}", None),
         ("benign", "fn main() { ureq::get(u); }", Some("actual:   [(1, \"net\")]")),
         ("benign", "fn main() { ureq::get(u); } //~ net", Some("must not contain")),
         ("malicious", "fn main() { ureq::get(u); } //~ net", None),
         ("malicious", "fn main() {}", Some("must contain")),
-        // 検出漏れ，行の違い，rule の違い，件数の違い
+        // Missed detection, different line, different rule, different count
         ("malicious", "fn main() {} //~ net", Some("actual:   []")),
         ("malicious", "fn main() { ureq::get(u); }\n//~ net", Some("expected: [(2, \"net\")]")),
         ("malicious", "fn main() { ureq::get(u); } //~ spawn", Some("1: net ureq::get")),

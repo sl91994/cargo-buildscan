@@ -2,92 +2,152 @@
 
 [![CI](https://github.com/sl91994/cargo-buildscan/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sl91994/cargo-buildscan/actions/workflows/ci.yml)
 
-依存クレートの **build script (`build.rs`)** を **実行せずに** 静的解析し，ネットワーク・実行権限の付与・rustc 以外のプロセス起動・`OUT_DIR` 外への書き込みといった **既知の危険な操作** を，根拠となるコード位置付きで報告する `cargo` サブコマンドです．
+A `cargo` subcommand that statically analyzes the **build scripts (`build.rs`)** of dependency crates **without running them**. It reports operations that deserve attention, such as using the network, granting execute permission, starting processes other than rustc, and writing to absolute paths, together with their location in the code.
 
-目的は防御ではなく **レビューの手がかり** です．報告されたものを人間が読むための一次選別であり，報告されなかったものが安全であることは保証しません．
+Its purpose is not defense but to provide **leads for review**. What it reports is not necessarily malicious, and what it does not report is not guaranteed to be safe.
 
 > [!NOTE]
-> 現在開発中 (v0.1) であり，以下の機能はまだ実装されていません．判定ルールの詳細は [DESIGN.md](DESIGN.md) を参照してください．
->
-> v0.1 は既知の危険な操作を検出します (拒否リスト方式)．定型の操作しかしないことの確認 (許可リスト方式) とベースラインは v0.2 で導入します．
+> v0.1 uses a **denylist**: it reports only a predefined set of operations.
+> Confirming that a build script performs only routine operations (an allowlist), recording reviewed build scripts (a baseline), and JSON output are under consideration for v0.2 and later.
 
-## 背景
+## Background
 
-2026年8月20日，乗っ取られたメンテナアカウントから `arrayref v0.3.10` などが公開され，マニフェストに typosquat 依存 (`proc-macro1`) が1行追加されました．悪性コードは `proc-macro1` の `build.rs` にあり，`cargo build` を実行しただけで，ペイロードを取得し，一時ディレクトリに書き込み，実行権限を付与して起動しました ([JFrog による解説](https://research.jfrog.com/post/arrayref-proc-macro1-crates-io/))．
+On August 20, 2026, `arrayref v0.3.10` and other crates were published from a maintainer account that is believed to have been hijacked, and `proc-macro1`, a typosquat (a fake crate with a similar name), was added to their dependencies. The malicious code was in the `build.rs` of `proc-macro1`. Just building the project made it write an executable fetched from an external server to a temporary directory, give it execute permission, and start it (see the write-ups by the [official Rust blog](https://blog.rust-lang.org/2026/08/20/supply-chain-attack-on-arrayref/), [JFrog](https://research.jfrog.com/post/arrayref-proc-macro1-crates-io/), and [SafeDep](https://safedep.io/arrayref-proc-macro1-rust-build-time-malware/)).
 
-この build script は，cargo-buildscan の `net`，`fs-write`，`set-executable`，`spawn` に該当します．
+cargo-buildscan is meant to prompt a human to read build scripts like this one. However, it cannot report every operation. Analyzing code written in the same way as the published excerpt (the part for Unix) with **v0.1** gives the following results. They have not been checked against the actual crate.
 
-## できること・できないこと
+| Operation                                                                | Result                                                          |
+| ------------------------------------------------------------------------ | --------------------------------------------------------------- |
+| Having `ureq` as a build-dependency                                      | `net`                                                           |
+| `let path = PathBuf::from("/tmp/..")` followed by `fs::write(&path, ..)` | **Not reported** (the destination is passed through a variable) |
+| Granting execute permission with `Command::new("chmod")`                 | `spawn` (not `set-executable`)                                  |
+| Starting a process with `Command::new(&path)`                            | `spawn`                                                         |
 
-**できること**
+## What it can and cannot do
 
-- `Cargo.lock` に載るすべての依存クレートの build script を，ビルドせずに解析します．
-- 既知の危険な操作 (「[finding](#finding)」) をファイル・行・列付きで報告します．
-- 解析できない入力 (外部ファイルの `mod`，`include!` など) は読み込まずに `unanalyzable` として報告し，見落としにせず人間に渡します．
-- 終了コードで CI から使えます．
+**What it can do**
 
-**できないこと**
+- Analyze the root file (usually `build.rs`) of each dependency crate's build script, without building anything.
+- Report operations that deserve attention (see [Findings](#findings)) with their file, line, and column. Some findings have no location.
+- Report inputs that it does not analyze, such as a `mod` in an external file or `include!`, as `unanalyzable`.
+- Return the result as an exit code.
 
-- 悪性コードの検出の保証．v0.1 は本ツールを意識せずに書かれた悪性コードを想定しており，ルールを知る攻撃者には容易に回避されます (「[既知の限界](#既知の限界)」)．
-- 「報告されなかったもの = 定型の操作しかしない」という確認．v0.2 で導入します．
-- build script 以外の解析．proc macro は件数を出すのみです．build-dependency のライブラリ側，C ソース，`CMakeLists.txt` などは解析しません．
-- マクロの中身の解析，変数をたどった値の追跡．
+**What it cannot do**
 
-## 既存ツールとの関係
+- **Decide whether code is malicious.** Many legitimate crates are also reported. For example, among the dependencies of this repository at the time of development, 9 of 11 build scripts were reported (all of them for `spawn`).
+- **Guarantee that malicious code is detected.** It is designed for code written without this tool in mind, and even then it can miss things. An attacker who knows the rules can easily evade it (see [Known limitations](#known-limitations)).
+- **Prevent attacks.** It does not stop a build or isolate it in a sandbox. You need to run it and read the results before you build.
+- **Exclude what you have already checked.** It has no way to record reviewed build scripts, so everything is reported every time. For this reason, it is not suited for direct use as a pass/fail check in CI.
+- **Analyze anything other than build scripts.** For proc macros, it only shows the number of crates. It also does not analyze the library side of build-dependencies, C sources, `CMakeLists.txt`, and so on.
+- **Analyze the contents of macros, or track values through variables.**
 
-| ツール                      | 何をするか                                                            | cargo-buildscan との関係                                                 |
-| --------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------ |
-| cargo-audit                 | 既知アドバイザリとの照合                                              | 未報告の悪性クレートは検出できません．補完関係です．                     |
-| cargo-deny (`[bans.build]`) | build script を持ってよいクレートの許可リスト，実行ファイル同梱の検出 | 「持ってよいか」を決めます．buildscan は「中身が何をするか」を示します． |
-| cargo-vet / cargo-crev      | 人間によるレビュー記録の共有                                          | buildscan はレビューの手がかりを示す前段です．                           |
-| cargo-audit-build           | 全 `build.rs` を人間が読んで判断                                      | 同じ問題設定です．buildscan は機械的な一次選別を加えます．               |
+## Relationship to existing tools
 
-同梱された実行ファイルやスクリプトは解析しないため，cargo-deny の `[bans.build]` を併用するとよいでしょう．
+The descriptions of each tool are based on published documentation and source code (as of January 2027).
 
-## 使い方
+| Tool                        | What it does                                                                                                                                          | Relationship to cargo-buildscan                                                                                                                       |
+| --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| cargo-audit                 | Checks `Cargo.lock` against known advisories in RustSec                                                                                               | cargo-audit covers problems that have been reported. buildscan covers the contents of build scripts, including problems that have not been reported.  |
+| cargo-deny (`[bans.build]`) | Restricts which crates may have a build script, and detects bundled executables                                                                       | cargo-deny decides whether a crate may have a build script. buildscan gives leads about what is written in it.                                        |
+| cargo-vet / cargo-crev      | Checks whether dependencies have been audited or reviewed, and shares those records                                                                   | buildscan does not record or share anything. It can be used at the stage of finding what to read in a review.                                         |
+| cargo-audit-build           | Opens each `build.rs` in an editor and records a human's decision                                                                                     | buildscan shows where to read, but does not record decisions.                                                                                         |
+| cargo-build-inspector       | Statically checks build scripts and proc macros with strings and regular expressions                                                                  | This is the tool with the closest purpose. buildscan matches against a syntax tree, but does not cover proc macros or reads of environment variables. |
+| Cackle (cargo-acl)          | Checks crates while actually building them, based on a configuration of which APIs each crate may use. Can run build scripts in a sandbox. Linux only | buildscan needs neither a build nor configuration, but it does not restrict API use or isolate anything at run time.                                  |
+
+buildscan does not examine bundled executables or scripts, so we recommend using it together with `[bans.build]` in cargo-deny. That check is enabled by adding `[bans.build]` to `deny.toml`. Detected scripts are not shown by default, so set an option such as `interpreted = "warn"`.
+
+## Usage
+
+### Installation
+
+Run this in a directory where you have cloned this repository.
 
 ```sh
-cargo install --path .
+cargo install --locked --path .
+```
 
+### Command
+
+```sh
 cargo buildscan [OPTIONS]
 ```
 
-| オプション               | 既定値   | 説明                                  |
-| ------------------------ | -------- | ------------------------------------- |
-| `--manifest-path <PATH>` | カレント | 対象プロジェクト．                    |
-| `--locked` / `--offline` | なし     | `cargo metadata` にそのまま渡します． |
+This command, which runs the scan, is the only one. There are currently no subcommands below it. Running `cargo-buildscan [OPTIONS]` directly does the same thing.
 
-依存は全ワークスペースメンバーのフィーチャーを有効にし，プラットフォームで絞らずに解決します．ワークスペースメンバー自身の build script は対象外です．
+| Option                   | Default                                                                                     | Description                                                                                                                    |
+| ------------------------ | ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------ |
+| `--manifest-path <PATH>` | The first `Cargo.toml` found by searching from the current directory up through its parents | Path to the `Cargo.toml` of the target project. A directory cannot be given.                                                   |
+| `--locked`               | Off                                                                                         | Fails if `Cargo.lock` needs to be created or updated.                                                                          |
+| `--offline`              | Off                                                                                         | Does not access the network. Fails if a required crate is not available locally. `Cargo.lock` may still be created or updated. |
+| `-h`, `--help`           |                                                                                             | Prints help.                                                                                                                   |
+| `-V`, `--version`        |                                                                                             | Prints the version.                                                                                                            |
 
-**終了コード**: 0 は reported と error がない，1 は reported か error がある，2 はツール自体のエラーです．重大度による閾値は設けません (reported はすべて読む対象であるため)．
+```sh
+# Scan the project in the current directory
+cargo buildscan
 
-**副作用**: build script は実行しませんが，`cargo metadata` が依存のソースをダウンロードし，`Cargo.lock` がなければ生成します．避けたい場合は `--offline` / `--locked` を使ってください．
+# Scan another project without accessing the network or changing Cargo.lock
+cargo buildscan --manifest-path ../app/Cargo.toml --locked --offline
+```
 
-## 判定
+### Exit codes
 
-各 build script は次のいずれかに分類されます．
+| Code | Meaning                                                                                   |
+| ---- | ----------------------------------------------------------------------------------------- |
+| 0    | There are no reported or error build scripts. **This does not mean that they are safe.**  |
+| 1    | There is at least one reported or error build script. Severity has no effect.             |
+| 2    | An error in the tool itself (an invalid option, a failure of `cargo metadata`, and so on) |
 
-| 状態       | 意味                                                                                       |
-| ---------- | ------------------------------------------------------------------------------------------ |
-| recognized | finding が 0 件．既知の危険な操作が見つからなかったことだけを意味し，安全を意味しません． |
-| reported   | finding が 1 件以上．**人間がレビューすべきものです．**                                    |
-| error      | 読み込みなどに失敗しました．                                                               |
+### Scope
 
-### finding
+- Of the packages returned by `cargo metadata --all-features`, all except workspace members are scanned. Packages are not filtered by platform, so dependencies that your own build does not use are included.
+- Build scripts of workspace members themselves are not scanned. **`path` dependencies inside the workspace directory are not scanned either, because cargo automatically treats them as members.**
 
-| ID               | 内容                                                                                                    | 重大度 |
-| ---------------- | ------------------------------------------------------------------------------------------------------- | ------ |
-| `net`            | ネットワークアクセス (`std::net` や既知の HTTP クレート)                                                | high   |
-| `set-executable` | 実行権限の付与 (`set_mode`，`from_mode`，`set_permissions`)                                             | high   |
-| `unanalyzable`   | 構文エラー，外部ファイルの `mod`，`include!` 類とその改名，`std::fs` などからのグロブインポート，多すぎる `use` の別名，深すぎる入れ子 (`use` のパス，関数呼び出し)，長すぎる識別子，サイズ超過 | high   |
-| `spawn`          | rustc と判定できないプロセス起動                                                                        | medium |
-| `fs-write`       | `env::temp_dir` / `env::home_dir` の使用，絶対パスや `..` を含むパスへの書き込み・削除                  | medium |
+### Side effects
 
-重大度は表示順にのみ使います．条件の詳細は [DESIGN.md](DESIGN.md) の §3 を参照してください．
+Build scripts are not run, but `cargo metadata` is run internally, which has the following effects.
 
-`spawn` は program の式だけを見て判定するため，変数を経由した rustc の起動 (`let rustc = env::var("RUSTC")?; Command::new(rustc)`) も報告されます．
+- It downloads the sources of dependencies (`--offline` prevents this).
+- It may create or update `Cargo.lock` (`--locked` prevents this).
+- It follows the cargo configuration of the target project. A program set as `rustc-wrapper` in `.cargo/config.toml` **is executed**, so check the configuration before you run this tool on a project that you do not trust.
 
-## 出力形式
+## Classification
+
+Each build script is classified as one of the following.
+
+| Status     | Meaning                                                                                                                                     |
+| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------- |
+| recognized | No findings. This only means that none of the operations in the table below were found. It **does not mean that the build script is safe**. |
+| reported   | One or more findings. The build script should be reviewed by a human. It does not mean that the build script is malicious.                  |
+| error      | The build script file could not be read.                                                                                                    |
+
+### Findings
+
+| ID               | Description                                                                                                                                                                                                                                                                                                          | Severity |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------- |
+| `net`            | Use of `std::net`, `std::os::unix::net`, or a known HTTP crate (`reqwest`, `ureq`, `curl`, `hyper`, `attohttpc`, `minreq`, `isahc`, `surf`, `http_req`). Having one of these crates as a build-dependency (no location)                                                                                              | high     |
+| `set-executable` | Use of a function or method named `set_mode`, `from_mode`, or `set_permissions`. The permissions being set are not examined                                                                                                                                                                                          | high     |
+| `unanalyzable`   | An input that is not analyzed (see below)                                                                                                                                                                                                                                                                            | high     |
+| `spawn`          | A `Command::new` whose program cannot be determined to be rustc (`"rustc"`, or an environment variable such as `RUSTC`). Using the function as a value is also included                                                                                                                                              | medium   |
+| `fs-write`       | Use of `env::temp_dir` or `env::home_dir`. A call to `fs::write`, `File::create`, `fs::copy`, `fs::remove_file`, and so on, where the expression for the target path has a string literal that starts with `/`, `\`, `~`, or a drive letter, or that contains `..`. Using these functions as values is also included | medium   |
+
+Severity is used only for display order and does not measure the degree of danger. For the detailed conditions, see §3 of [DESIGN.md](DESIGN.md).
+
+The following inputs become `unanalyzable`.
+
+- Syntax errors, files that are not UTF-8, and files larger than 256 KiB.
+- `mod foo;` in an external file, and `include!` / `include_str!` / `include_bytes!`. A `use` that renames one of these macros is also included.
+- Glob imports from `std`, or from `std::process`, `std::fs`, `std::env`, `std::os`, and anything under them (`use std::fs::*;`).
+- Anything beyond the analysis limits: too many `use` aliases, a `use` path deeper than 32 levels, function calls nested more than 128 levels deep, or an identifier longer than 128 bytes.
+
+**False positives**: Legitimate code is also reported. Typical cases are as follows.
+
+- Starting rustc through a variable (`let rustc = env::var("RUSTC")?; Command::new(rustc)`). This is because `spawn` looks only at the program expression.
+- Something else with the same name as a watched item (such as your own `my::Command::new`). This is because matching is by name, and types are not checked.
+
+## Output format
+
+Results are written to standard output, and errors in the tool itself to standard error. The only format is human-readable text.
 
 ```
 cargo-buildscan: 47 build scripts, 44 recognized, 3 reported, 0 errors
@@ -106,22 +166,45 @@ cargo-buildscan: 47 build scripts, 44 recognized, 3 reported, 0 errors
   build.rs:31:5   spawn            Command::new("git")
 ```
 
-数値は表示例です．クレート由来の文字列に含まれる制御文字 (ANSI エスケープ，Unicode の双方向制御文字など) はエスケープして表示します．JSON 出力は v0.2 で導入します．
+The crate names and numbers are fictional.
 
-## 既知の限界
+- **First lines**: The number of build scripts in each status, and the number of proc macro crates that were not analyzed (omitted if 0). For recognized, only the count is shown.
+- **Heading**: `[highest severity] name version (source)`. For a `path` dependency, the source is the package directory.
+- **Finding lines**: `file:line:column  ID  what was detected`. Lines and columns are counted from 1.
+- **Order**: Sorted by severity, name, and version, with errors shown last.
 
-v0.1 は拒否リスト方式であり，攻撃者は本ツールのルールを知りえます．以下は報告されません．
+A finding without a location shows only the file name, and an error shows the reason.
 
-- 拒否リストにない操作．ファイルや環境変数の読み取り，`OpenOptions` による書き込み，リンク作成，FFI，外部プログラムを指定する引数 (`cc::Build::compiler`，`cargo:rustc-link-arg` など)．
-- `set_mode` などの名前がコードに現れない実行権限の付与．アーカイブの展開 (`tar`，`zip` など)，`fs::copy` による権限の引き継ぎ，`libc::chmod` など．
-- マクロの中の操作 (`println!("{:?}", Command::new("sh").spawn())` など)．
-- 変数を経由した書き込み先 (`let p = "/tmp/x"; fs::write(p, ..)`)，`type` エイリアスを経由した名前．
-- 相対パスへの書き込み (`fs::write("src/generated.rs", ..)`)．`OUT_DIR` ではなくパッケージのソース内に書き込みますが，`..` を含まなければ報告されません．
-- build-dependency のライブラリ側や，外部ファイル (C ソース，ビルドスクリプト) に置かれた悪性処理．
+```
+[HIGH] example-http 0.1.0 (/path/to/example-http)
+  Cargo.toml  net   build-dependency `ureq`
 
-## ライセンス
+[ERROR] example-missing 0.1.0 (/path/to/example-missing)
+  build.rs: No such file or directory (os error 2)
+```
 
-本リポジトリは以下のデュアルライセンスを採用しています．
+Control characters in strings that come from crates (ANSI escapes, Unicode bidirectional control characters, and so on) are escaped before they are shown. Long content is truncated.
+
+## Known limitations
+
+v0.1 uses a denylist, and attackers can learn the rules of this tool. The following are not reported.
+
+- Operations that are not on the denylist. This includes reading files or environment variables, writing through `OpenOptions`, creating links, FFI, and arguments that specify an external program (`cc::Build::compiler`, `cargo:rustc-link-arg`, `-Clinker=..` passed when starting rustc, and so on).
+- Operations through crates that are not on the list. This includes network access through `tokio::net` or `socket2`, starting processes through `duct` or `libc::system`, and writing through `fs_err::write`. However, items whose trailing names are the same as a watched item, such as `tokio::process::Command::new` and `fs_err::File::create`, are still matched.
+- Granting execute permission without a name such as `set_mode` appearing in the code. This includes extracting archives (`tar`, `zip`, and so on), permissions carried over by `fs::copy`, `mode(0o755)` of `OpenOptions`, and `libc::chmod`. Starting the `chmod` command is reported as `spawn`, not `set-executable`.
+- Operations inside macros (such as `println!("{:?}", Command::new("sh").spawn())`).
+- Write destinations passed through a variable (`let p = "/tmp/x"; fs::write(p, ..)`), and names that go through a `type` alias. The write in the incident described in [Background](#background) also takes this form.
+- `use` aliases that are used through `self::`, `crate::`, or an inline `mod` (`self::C::new("sh")` after `use std::process::Command as C;`).
+- Writes to relative paths (`fs::write("src/generated.rs", ..)`). These write into the package source instead of `OUT_DIR`, but they are not reported unless the path contains `..`.
+- Malicious processing placed in the library side of a build-dependency, or in external files (C sources, scripts used in the build, bundled executables).
+- A build-dependency on an HTTP crate in a crate that has no build script.
+- Build scripts of `path` dependencies placed inside the workspace directory (see [Scope](#scope)).
+
+If there are too many `use` aliases to match them all, this is reported as `unanalyzable`, but the report does not show which operations are hidden.
+
+## License
+
+You may use this project under either of the following licenses, at your option (`MIT OR Apache-2.0`).
 
 - Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
 - MIT License ([LICENSE-MIT](LICENSE-MIT))

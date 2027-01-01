@@ -1,4 +1,4 @@
-// cargo が渡す環境変数を読み，`cargo:` の指示を出力する
+// Reads the environment variables that cargo sets, and prints `cargo:` instructions
 use std::env;
 
 fn main() {

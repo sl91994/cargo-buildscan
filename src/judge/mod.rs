@@ -1,3 +1,8 @@
+//! Judge: walks the syntax tree and matches it against the rules.
+//!
+//! `Visitor` notifies the rules in `CHECKS` of what it finds, through the hooks of `Check`.
+//! `Finding`, which Load and Report also use, is defined here too.
+
 pub mod fs_write;
 pub mod net;
 pub mod set_executable;
@@ -16,28 +21,37 @@ use crate::{
     source::{Location, Source},
 };
 
-/// ルールの一覧
+/// Rules that the visitor notifies.
+/// - `Rule::Unanalyzable` has no entry here, because `load.rs`, `names.rs`, and `scan.rs` report
+///   it.
+/// - Build-dependencies are not checked through this list, because they are not in the syntax tree
+///   (`net::check_build_deps()` checks them).
 const CHECKS: &[&dyn Check] =
     &[&net::Net, &set_executable::SetExecutable, &spawn::Spawn, &fs_write::FsWrite];
 
-/// `finding` の分類，出力用に "set-executable" 等の文字列へ変換する
+/// Classification of a `finding`. Converted to a string such as "set-executable" for output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Rule {
-    /// `std::net`，`std::os::unix::net` の使用．
-    /// 既知のHTTPクレート (`reqwest`, `ureq`, `curl`, `hyper`, `attohttpc`, `minreq` 等) の使用と build-dependency
+    /// Use of `std::net` or `std::os::unix::net`.
+    /// Use of a known HTTP crate (`reqwest`, `ureq`, `curl`, `hyper`, `attohttpc`, `minreq`, and so
+    /// on), or having one as a build-dependency.
     Net,
-    /// 名前が `set_mode`, `from_mode`, `set_permissions` の関数・メソッド・パス
+    /// Functions, methods, and paths named `set_mode`, `from_mode`, or `set_permissions`.
     SetExecutable,
-    /// 構文エラー，外部ファイルの `mod`，`include!` 類，監視対象モジュールからのグロブインポート，サイズ超過
+    /// Inputs that are not analyzed: files that are too large or not UTF-8, syntax errors, nesting
+    /// that is too deep, identifiers that are too long, `mod` in external files, the `include!`
+    /// family (including a `use` that renames one), glob imports from forbidden modules (`std::fs`
+    /// and so on), and too many `use` aliases.
     Unanalyzable,
-    /// program が rustc と判定できない `Command::new`，呼び出し以外の形での出現
+    /// `Command::new` whose program cannot be determined to be rustc, or that is used as a value.
     Spawn,
-    /// `env::temp_dir` / `env::home_dir` の使用，危険なリテラルを書き込み先に含む書き込み・削除
+    /// Use of `env::temp_dir` / `env::home_dir`, calls that write, remove, or rename a path whose
+    /// expression contains a dangerous literal, and such functions used as values.
     FsWrite,
 }
 
 impl Rule {
-    /// 出力に使うID (`"set-executable"` 等)
+    /// ID used for output (`"set-executable"` and so on).
     pub fn id(self) -> &'static str {
         match self {
             Rule::Net => "net",
@@ -48,7 +62,7 @@ impl Rule {
         }
     }
 
-    /// ルール違反の重大度
+    /// Severity of a violation of the rule.
     pub fn severity(self) -> Severity {
         match self {
             Rule::Net => Severity::High,
@@ -60,7 +74,8 @@ impl Rule {
     }
 }
 
-/// 表示順にのみ使用する．`Rule` から一意に定まる (High < Medium < Low)
+/// Used only for display (the label in the heading and the order). Uniquely determined by `Rule`
+/// (High < Medium < Low).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Severity {
     High,
@@ -69,7 +84,7 @@ pub enum Severity {
 }
 
 impl Severity {
-    /// 出力に使う表記 (`"HIGH"` 等)
+    /// Label used for output (`"HIGH"` and so on).
     pub fn label(self) -> &'static str {
         match self {
             Severity::High => "HIGH",
@@ -79,31 +94,33 @@ impl Severity {
     }
 }
 
-/// finding の位置と，その行のスニペット (ソースコード)
+/// Location of a finding and the snippet (source code) of its line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Site {
     pub location: Location,
-    /// 検出した位置のソースコード
+    /// Source code of the line, trimmed and truncated to `MAX_SNIPPET_CHARS`. Not used for display.
     pub snippet: String,
 }
 
-/// 単一の検出結果を表す構造体
+/// A single detection result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
     pub rule: Rule,
-    /// パッケージルートからの相対パス (区切り文字は `/`)
+    /// Path used for output. Relative to the package root, unless the file is outside it
+    /// (`BuildScript::display_path`). `Cargo.toml` for a build-dependency.
     pub file: String,
-    /// 位置を持たない `finding` (ルートファイルのサイズ超過等) では `None`
+    /// `None` for a `finding` without a location (such as a root file that is too large).
     pub site: Option<Site>,
-    /// 検出した操作と理由 (`ureq::get`，`std::fs::write (destination not under OUT_DIR)` 等)
+    /// The detected operation and the reason (such as `ureq::get` or
+    /// `fs::write ("/tmp/x" is outside OUT_DIR)`).
     pub message: String,
 }
 
 impl Finding {
-    /// `span` の位置にある `finding` を作る．`span` は `source` を解析したものに限る
+    /// Creates a `finding` at the location of `span`. `span` must come from parsing `source`.
     pub fn at(rule: Rule, source: &Source, span: Span, message: String) -> Self {
         let location = source.location(span);
-        // 取得できない場合は panic を避けて，空文字列にフォールバック
+        // If it cannot be obtained, fall back to an empty string instead of panicking
         let snippet = source.line_text(location.line).unwrap_or_default().trim();
         let truncated = truncate(snippet, config::MAX_SNIPPET_CHARS).into_owned();
         let site: Site = Site { location, snippet: truncated };
@@ -111,109 +128,113 @@ impl Finding {
         Self { rule, file: source.path.to_string(), site: Some(site), message }
     }
 
-    /// 位置を持たない `finding` を作る．(ルートファイルのサイズ超過等)
+    /// Creates a `finding` without a location (such as for a root file that is too large).
     pub fn without_location(rule: Rule, file: String, message: String) -> Self {
         Self { rule, file, site: None, message }
     }
 }
 
-/// パスの出現位置
+/// Where a path appears.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PathPos {
-    /// 関数呼び出しの関数側 (`Command::new(..)`)
+    /// The function side of a function call (`Command::new(..)`).
     Callee,
-    /// 値としての出現 (`let f = Command::new;`，`.map(PathBuf::from)`)
+    /// As a value (`let f = Command::new;`, `.map(PathBuf::from)`), or as a path pattern
+    /// (`a::B => ..`).
     Value,
-    /// use 文
+    /// A use statement.
     Use,
-    /// 型，パターン，構造体式など
+    /// Types, patterns with fields (`a::C(_)`, `a::D { .. }`), struct expressions, and so on.
     Other,
 }
 
-/// 置き換え後の候補を持つパス
+/// A path with its candidates after replacement.
 #[derive(Debug)]
 pub struct PathRef {
-    /// 元の表記 (`env::temp_dir`)．`message` に使う
+    /// Notation before alias replacement (`env::temp_dir`), without generic arguments, the leading
+    /// `::`, or `r#`. Used in `message`.
     pub display: String,
-    /// `Aliases::expand` の結果
-    /// `use` の別名を展開して得た，そのパスが指しうる絶対パス
+    /// Paths used for matching (the result of `Aliases::expand`): the original path, and those with
+    /// the first segment replaced using `use` aliases.
+    /// - Example: `C::new` with `use std::process::Command as C;` -> `C::new` and
+    ///   `std::process::Command::new`
     pub candidates: Vec<Segments>,
-    /// セグメントの `span`
-    /// - `path_ref()` (C::new): 先頭のセグメント
-    /// - `path_ref()` (<C>::new): `<`
-    /// - `use_ref()`: 末尾のセグメント (グロブなら `*`)
+    /// `span` of a segment.
+    /// - `path_ref()` (`C::new`): the first segment
+    /// - `path_ref()` (`<C>::new`): `<`
+    /// - `use_ref()`: the last segment (`*` for a glob)
     pub span: Span,
 }
 
 impl PathRef {
-    /// 関数・型: いずれかの候補の末尾が `suffix` に一致
-    /// - 使用例: `spawn` / `fs_write`
+    /// Functions and types: the end of any candidate matches `suffix`.
+    /// - Used by: `spawn` / `fs_write`
     pub fn ends_with(&self, suffix: PathSuffix) -> bool {
         self.candidates.iter().any(|candidate| ends_with(candidate, suffix))
     }
 
-    /// モジュール: いずれかの候補の先頭が `module` に一致
-    /// - 使用例: `net`
+    /// Modules: the start of any candidate matches `module`.
+    /// - Used by: `net`
     pub fn starts_with(&self, module: ModulePath) -> bool {
         self.candidates.iter().any(|candidate| starts_with(candidate, module))
     }
 
-    /// いずれかの候補の最後のセグメントが `names` のどれか
-    /// - 使用例: `set-executable`
+    /// The last segment of any candidate is one of `names`.
+    /// - Used by: `set-executable`
     pub fn last_is(&self, names: &[&str]) -> bool {
         self.candidates
             .iter()
             .any(|candidate| candidate.last().is_some_and(|name| names.contains(&name.as_str())))
     }
 
-    /// 関数・型: いずれかの候補の末尾が `suffixes` のどれかに一致
+    /// Functions and types: the end of any candidate matches one of `suffixes`.
     pub fn ends_with_any(&self, suffixes: &[PathSuffix]) -> bool {
         suffixes.iter().any(|suffix| self.ends_with(suffix))
     }
 }
 
-/// 各ルールに渡す文脈
-/// - 構文木のパスを `PathRef` に変換し，`finding` を収集する
+/// Context passed to each rule.
+/// - Converts paths in the syntax tree to `PathRef`, and collects `finding`s.
 pub struct Context<'a> {
     pub source: &'a Source,
     pub aliases: &'a Aliases,
-    findings: Vec<Finding>, // 追加は report 経由のみ
+    findings: Vec<Finding>, // added only through report
 }
 
 impl Context<'_> {
-    /// <型>::関数も含むパスを `PathRef` に変換する
+    /// Converts a path, including `<type>::function`, to a `PathRef`.
     pub fn path_ref(&self, qself: Option<&syn::QSelf>, path: &syn::Path) -> PathRef {
-        let segs = segments(path); // セグメント列にする
-        // 通常のパス: qself が None のとき
+        let segs = segments(path); // convert to segments
+        // Ordinary path: qself is None
         let Some(q) = qself else {
-            let display = segs.join(SEPARATOR); // "::" で連結
-            let candidates = self.aliases.expand(&segs); // 元のパスに加えて，先頭のセグメントを aliases で置き換えたもの
-            let span = path.segments[0].ident.span(); // 先頭のセグメント
+            let display = segs.join(SEPARATOR); // join with "::"
+            let candidates = self.aliases.expand(&segs); // original path + first segment replaced using aliases
+            let span = path.segments[0].ident.span(); // the first segment
 
             return PathRef { display, candidates, span };
         };
 
-        // <型>::関数: qself が Some のとき
-        let rest = &segs[q.position..]; // トレイト名を除いた残り
+        // <type>::function: qself is Some
+        let rest = &segs[q.position..]; // the rest, without the trait name
         let mut candidates: Vec<Segments> = Vec::new();
         let ty_segs = type_path(&q.ty).map(segments);
         match &ty_segs {
-            // 型がパス
+            // The type is a path
             Some(ty) => {
-                // <C>::new -> C::new として扱う
+                // Treat <C>::new as C::new
                 let full = [ty.as_slice(), rest].concat();
                 candidates.extend(self.aliases.expand(&full));
             }
-            // 型がパスでない
+            // The type is not a path
             None => {
-                // [u8] 等は名前が無く，別名を引けない
+                // [u8] and the like have no name, so aliases cannot be looked up
                 candidates.push(rest.to_vec());
             }
         }
 
-        // segs 全体 (Trait::f) も expand して追加
+        // Also expand and add the whole of segs (Trait::f)
         if q.position > 0 {
-            // Tr::new としても照合する
+            // Match as Tr::new too
             candidates.extend(self.aliases.expand(&segs));
         }
 
@@ -225,15 +246,15 @@ impl Context<'_> {
         } else {
             format!("<{}>::{}", ty_name, rest_name)
         };
-        let span = q.lt_token.span; // < の位置
+        let span = q.lt_token.span; // position of <
 
         PathRef { display, candidates, span }
     }
 
-    /// `use` 文の1項目を `PathRef` に変換する
+    /// Converts one item of a `use` statement to a `PathRef`.
     pub fn use_ref(&self, entry: &UseEntry) -> PathRef {
         let display = match &entry.kind {
-            UseKind::Glob => format!("{}::*", entry.path.join(SEPARATOR)), // Glob の場合は末尾に "::*" を付加する
+            UseKind::Glob => format!("{}::*", entry.path.join(SEPARATOR)), // for Glob, add "::*" to the end
             _ => entry.path.join(SEPARATOR),
         };
         let candidates = self.aliases.expand(&entry.path);
@@ -242,56 +263,63 @@ impl Context<'_> {
         PathRef { display, candidates, span }
     }
 
-    /// ルールが発見した問題を `finding` として記録する
+    /// Records a problem found by a rule as a `finding`.
     pub fn report(&mut self, rule: Rule, span: Span, message: String) {
         let finding = Finding::at(rule, self.source, span, message);
         self.findings.push(finding);
     }
 }
 
-/// 括弧を外し，型がパスならそれを返す
-/// - 例: `(Command)`  -> `Command`
+/// Removes parentheses, and returns the path if the type is a path.
+/// - Example: `(Command)` -> `Command`
 fn type_path(mut ty: &syn::Type) -> Option<&syn::Path> {
-    // 括弧がなくなるまで内側へ進む
+    // Go inward until there are no more parentheses
     loop {
         match ty {
-            syn::Type::Paren(t) => ty = &t.elem, // 括弧の内側に降りる
-            syn::Type::Group(t) => ty = &t.elem, // 同上
+            syn::Type::Paren(t) => ty = &t.elem, // go inside the parentheses
+            syn::Type::Group(t) => ty = &t.elem, // same as above
             syn::Type::Path(t) => return Some(&t.path),
             _ => return None,
         }
     }
 }
 
-/// 各ルールが実装するフック．既定の実装は何もしない
+/// Hooks that each rule implements. The default implementations do nothing.
+/// - For a function call, both `path()` (with `PathPos::Callee`) and `call()` are called.
 #[allow(unused_variables)]
 pub trait Check {
-    /// パスの全ての出現 (呼び出しの関数側も含む)
+    /// A path, including the function side of a call and each item of a `use` statement.
+    /// - Not called for attributes, macro names, the contents of macros, or `extern crate`.
     fn path(&self, cx: &mut Context, path: &PathRef, pos: PathPos) {}
-    /// 関数側がパスの関数呼び出し
+    /// A function call whose function side is a path.
     fn call(&self, cx: &mut Context, callee: &PathRef, call: &syn::ExprCall) {}
+    /// A method call (`x.f(..)`). The type of the receiver (`x`) is not known.
     fn method_call(&self, cx: &mut Context, call: &syn::ExprMethodCall) {}
+    /// An `extern crate ..;`.
     fn extern_crate(&self, cx: &mut Context, item: &syn::ItemExternCrate) {}
+    /// A macro call (`m!(..)`). Its contents are available only as a token stream. None of the
+    /// current rules use this.
     fn macro_call(&self, cx: &mut Context, mac: &syn::Macro) {}
 }
 
-/// 構文木を巡回し発見したものを `PathRef` に変換して，各ルールのフックに通知する
+/// Walks the syntax tree, converts what it finds to `PathRef`, and notifies the hooks of each rule.
 struct Visitor<'a> {
-    /// `PathRef` への変換と，`finding` の収集
+    /// Conversion to `PathRef` and collection of `finding`s.
     cx: Context<'a>,
-    /// 通知先のルール
+    /// Rules to notify.
     checks: &'a [&'a dyn Check],
 }
 
 impl Visitor<'_> {
-    /// 全てのルールの `path()` フックを呼ぶ
+    /// Calls the `path()` hook of every rule.
     fn emit_path(&mut self, path: &PathRef, pos: PathPos) {
         for check in self.checks {
             check.path(&mut self.cx, path, pos);
         }
     }
 
-    /// 報告済みパスの内側 (`qself` の型とジェネリクス引数) だけを走査する
+    /// Walks only the inside (the type of `qself` and the generic arguments) of a path that the
+    /// rules have already been notified of.
     fn walk_inner(&mut self, expr: &syn::ExprPath) {
         if let Some(q) = &expr.qself {
             self.visit_qself(q);
@@ -302,13 +330,14 @@ impl Visitor<'_> {
 }
 
 impl<'ast> Visit<'ast> for Visitor<'_> {
-    /// 関数呼び出しの関数側を `Callee` として通知し，その内側と引数を走査する
+    /// Notifies the function side of a call as `Callee`, and walks its inside and the arguments.
     ///
-    /// 既定の走査に任せると，関数側が `Value` としても届くため，自分で分けて走査する．
-    /// 関数側がパスでないもの (`(f)(x)` など) は，既定の走査に任せる
-    /// - 例: `Command::new(x)` -> `Command::new` (`Callee`)，`x` (`Value`)
+    /// The default walk would also deliver the function side as `Value`, so they are walked
+    /// separately here.
+    /// If the function side is not a path (such as `(f)(x)`), it is left to the default walk.
+    /// - Example: `Command::new(x)` -> `Command::new` (`Callee`), `x` (`Value`)
     fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-        // 関数側がパスでなければ，既定の走査に任せる
+        // If the function side is not a path, leave it to the default walk
         let syn::Expr::Path(func) = &*call.func else {
             syn::visit::visit_expr_call(self, call);
             return;
@@ -318,7 +347,7 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         self.emit_path(&path_ref, PathPos::Callee);
 
         for check in self.checks {
-            // 各ルールの `call()` フックを呼ぶ
+            // Call the `call()` hook of each rule
             check.call(&mut self.cx, &path_ref, call);
         }
 
@@ -329,24 +358,25 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         }
     }
 
-    /// 値として現れたパスを `Value` として通知し，その内側を走査する
-    /// - 例: `let f = Command::new;` -> `Command::new` (`Value`)
+    /// Notifies a path that appears as a value as `Value`, and walks its inside.
+    /// - Example: `let f = Command::new;` -> `Command::new` (`Value`)
     fn visit_expr_path(&mut self, expr: &'ast syn::ExprPath) {
         let path_ref = self.cx.path_ref(expr.qself.as_ref(), &expr.path);
         self.emit_path(&path_ref, PathPos::Value);
         self.walk_inner(expr);
     }
 
-    /// 型や構造体式などのパスを `Other` として通知し，ジェネリクス引数を走査する
-    /// - 例: `Vec<Command>` -> `Vec` (`Other`)，`Command` (`Other`)
+    /// Notifies a path in a type, struct expression, and so on as `Other`, and walks its generic
+    /// arguments.
+    /// - Example: `Vec<Command>` -> `Vec` (`Other`), `Command` (`Other`)
     fn visit_path(&mut self, path: &'ast syn::Path) {
         let path_ref = self.cx.path_ref(None, path);
         self.emit_path(&path_ref, PathPos::Other);
         syn::visit::visit_path(self, path);
     }
 
-    /// `use` 文を1項目ずつに分け，`Use` として通知する
-    /// - 例: `use std::{fs, net::*};` -> `std::fs` (`Use`)，`std::net::*` (`Use`)
+    /// Splits a `use` statement into single items and notifies each as `Use`.
+    /// - Example: `use std::{fs, net::*};` -> `std::fs` (`Use`), `std::net::*` (`Use`)
     fn visit_item_use(&mut self, item: &'ast syn::ItemUse) {
         let use_entries = flatten_use(item);
         for entry in use_entries {
@@ -355,16 +385,17 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         }
     }
 
-    /// `extern crate` を各ルールに通知する．`syn::Path` を持たないため，`path()` フックには届かない
-    /// - 例: `extern crate ureq as u;` -> `extern_crate()` フックに `item`
+    /// Notifies each rule of an `extern crate`. It has no `syn::Path`, so it does not reach the
+    /// `path()` hook.
+    /// - Example: `extern crate ureq as u;` -> `item` to the `extern_crate()` hook
     fn visit_item_extern_crate(&mut self, item: &'ast syn::ItemExternCrate) {
         for check in self.checks {
             check.extern_crate(&mut self.cx, item);
         }
     }
 
-    /// メソッド呼び出しを各ルールに通知し，レシーバと引数を走査する
-    /// - 例: `perms.set_mode(0o755)` -> `method_call()` フックに `call`
+    /// Notifies each rule of a method call, and walks the receiver and the arguments.
+    /// - Example: `perms.set_mode(0o755)` -> `call` to the `method_call()` hook
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
         for check in self.checks {
             check.method_call(&mut self.cx, call);
@@ -372,20 +403,21 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         syn::visit::visit_expr_method_call(self, call);
     }
 
-    /// マクロ呼び出しを各ルールに通知する．マクロ名と中身は走査しない
-    /// - 例: `println!("{:?}", Command::new("sh"))` -> `macro_call()` フックに `mac` のみ
+    /// Notifies each rule of a macro call. The macro name and contents are not walked.
+    /// - Example: `println!("{:?}", Command::new("sh"))` -> only `mac` to the `macro_call()` hook
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
         for check in self.checks {
             check.macro_call(&mut self.cx, mac);
         }
     }
 
-    /// 属性は操作ではないため，何もしない (既定の走査では `cfg` などが `Other` として届く)
-    /// - 例: `#[cfg(unix)]` -> 通知なし
+    /// Does nothing, because attributes are not operations (the default walk would deliver `cfg`
+    /// and so on as `Other`).
+    /// - Example: `#[cfg(unix)]` -> no notification
     fn visit_attribute(&mut self, _attr: &'ast syn::Attribute) {}
 }
 
-/// `checks` のルールで `file` を巡回し，発見した `finding` を返す
+/// Walks `file` with the rules in `checks` and returns the `finding`s.
 fn run(
     file: &syn::File,
     source: &Source,
@@ -394,12 +426,12 @@ fn run(
 ) -> Vec<Finding> {
     let cx = Context { source, aliases, findings: Vec::new() };
     let mut visitor = Visitor { cx, checks };
-    visitor.visit_file(file); // 巡回開始
+    visitor.visit_file(file); // start walking
     visitor.cx.findings
 }
 
-/// 全てのルール (`CHECKS`) で build script を判定する
-/// - 例: `fn main() {}` -> `[]`
+/// Judges a build script with all rules (`CHECKS`).
+/// - Example: `fn main() {}` -> `[]`
 pub fn judge(file: &syn::File, source: &Source, aliases: &Aliases) -> Vec<Finding> {
     run(file, source, aliases, CHECKS)
 }
@@ -410,7 +442,7 @@ mod tests {
     use crate::{names::flatten_use, source::tests::span_of};
     use std::cell::RefCell;
 
-    /// `Command::new` を報告するだけのルール
+    /// Rule that only reports `Command::new`.
     struct Dummy;
 
     impl Check for Dummy {
@@ -422,7 +454,7 @@ mod tests {
         }
     }
 
-    /// 届いた通知を順に記録するルール
+    /// Rule that records the notifications it receives, in order.
     #[derive(Default)]
     struct Recorder(RefCell<Vec<String>>);
 
@@ -448,8 +480,8 @@ mod tests {
         }
     }
 
-    /// `src` を巡回し，届いた通知を順に返す
-    /// - 例: `fn f(c: Command) {}` -> `["Command Other"]`
+    /// Walks `src` and returns the notifications received, in order.
+    /// - Example: `fn f(c: Command) {}` -> `["Command Other"]`
     fn record(src: &str) -> Vec<String> {
         let file = syn::parse_file(src).unwrap();
         let aliases = Aliases::build(&file);
@@ -459,15 +491,16 @@ mod tests {
         recorder.0.into_inner()
     }
 
-    /// 候補の一覧から `PathRef` を組み立てる
-    /// 例: `["a::b"]` -> candidates が `[["a", "b"]]`
+    /// Builds a `PathRef` from a list of candidates.
+    /// Example: `["a::b"]` -> candidates is `[["a", "b"]]`
     fn path_ref_of(candidates: &[&str]) -> PathRef {
         let candidates =
             candidates.iter().map(|s| s.split("::").map(|seg| seg.to_string()).collect()).collect();
         PathRef { display: "dummy_display".to_string(), candidates, span: Span::call_site() }
     }
 
-    /// `uses` から別名表を作り，`expr` を `path_ref()` に通して，(`display`, `candidates`) を返す
+    /// Builds the alias table from `uses`, passes `expr` to `path_ref()`, and returns
+    /// (`display`, `candidates`).
     fn path_ref_from(uses: &str, expr: &str) -> (String, Vec<String>) {
         let file = syn::parse_file(uses).unwrap();
         let aliases = Aliases::build(&file);
@@ -482,7 +515,8 @@ mod tests {
         (path.display, candidates)
     }
 
-    /// `src` の `use` を全て `use_ref()` に通し，[(`display`, `candidates`, 列)] を順に返す
+    /// Passes every `use` in `src` to `use_ref()`, and returns [(`display`, `candidates`, column)]
+    /// in order.
     fn use_refs_from(src: &str) -> Vec<(String, Vec<String>, usize)> {
         let mut result: Vec<(String, Vec<String>, usize)> = Vec::new();
         let file = syn::parse_file(src).unwrap();
@@ -553,24 +587,26 @@ mod tests {
         );
     }
 
-    /// スニペットは前後の空白を除いてから，`MAX_SNIPPET_CHARS` 文字に切り詰める
-    /// - 行全体を複製すると，1行に大量の `finding` がある入力でメモリを使い切るため
+    /// Snippets are trimmed of surrounding whitespace and then truncated to `MAX_SNIPPET_CHARS`
+    /// characters.
+    /// - This is because copying the whole line would exhaust memory for an input with a large
+    ///   number of `finding`s on one line.
     #[test]
     fn at_truncates_long_snippet() {
         let max = config::MAX_SNIPPET_CHARS;
 
-        // (行の内容，位置を求める識別子，期待するスニペット)
+        // (contents of the line, identifier that gives the location, expected snippet)
         let cases = [
-            // 上限ちょうど．行頭の空白は文字数に含めない
+            // Exactly the limit. Leading whitespace is not counted
             (format!("    {}", "a".repeat(max)), "a".repeat(max), "a".repeat(max)),
             (
                 format!("    {}", "a".repeat(max + 1)),
                 "a".repeat(max + 1),
                 format!("{}…", "a".repeat(max)),
             ),
-            // バイト数ではなく文字数で数える
+            // Counted in characters, not bytes
             ("あ".repeat(max), "あ".repeat(max), "あ".repeat(max)),
-            // 切り詰めた範囲より後ろにある `finding` でも，行の先頭から切り出す
+            // Taken from the start of the line even if the `finding` is beyond the truncated range
             (
                 format!("{}target", "b;".repeat(max)),
                 "target".to_owned(),
@@ -597,11 +633,11 @@ mod tests {
         assert_eq!(finding.site, None);
     }
 
-    /// `PathRef` の各メソッドに対するテスト
-    /// [(candidates, 引数, 期待値)]
+    /// Tests for each method of `PathRef`.
+    /// [(candidates, argument, expected)]
     mod path_ref_methods {
         use super::*;
-        /// `PathRef::ends_with()` に対するテスト
+        /// Tests for `PathRef::ends_with()`.
         #[test]
         fn test_ends_with() {
             let cases = [
@@ -616,7 +652,7 @@ mod tests {
             }
         }
 
-        /// `PathRef::starts_with()` に対するテスト
+        /// Tests for `PathRef::starts_with()`.
         #[test]
         fn test_starts_with() {
             let cases = [
@@ -630,7 +666,7 @@ mod tests {
             }
         }
 
-        /// `PathRef::last_is()` に対するテスト
+        /// Tests for `PathRef::last_is()`.
         #[test]
         fn test_last_is() {
             let cases = [
@@ -646,14 +682,14 @@ mod tests {
         }
     }
 
-    /// `Context` の各メソッドに対するテスト
+    /// Tests for each method of `Context`.
     mod context_methods {
         use super::*;
 
-        /// `Context::path_ref()` に対するテスト
+        /// Tests for `Context::path_ref()`.
         #[test]
         fn path_ref_expands_aliases() {
-            // [((uses, expr), (期待値(display, candidates)))]
+            // [((uses, expr), (expected(display, candidates)))]
             let cases = &[
                 (
                     ("use std::process::Command as C;", "C::new"),
@@ -689,12 +725,12 @@ mod tests {
             }
         }
 
-        /// `Context::use_ref()` に対するテスト
+        /// Tests for `Context::use_ref()`.
         #[test]
         fn use_ref_expands_aliases() {
             type Want<'a> = (&'a str, &'a [&'a str], usize);
 
-            // [(uses, 期待値の一覧)]
+            // [(uses, list of expected values)]
             let cases: &[(&str, &[Want])] = &[
                 (
                     "use std::net::TcpStream;",
@@ -721,7 +757,7 @@ mod tests {
             }
         }
 
-        /// `Context::report()` に対するテスト
+        /// Tests for `Context::report()`.
         #[test]
         fn test_report() {
             let source = Source::new(
@@ -739,7 +775,7 @@ mod tests {
         }
     }
 
-    /// `&dyn Check` 経由で正常に呼べること
+    /// Checks that a rule can be called through `&dyn Check`.
     #[test]
     fn test_check_call() {
         let checks: &[&dyn Check] = &[&Dummy];
@@ -747,24 +783,24 @@ mod tests {
         let aliases = Aliases::default();
         let mut cx = Context { source: &source, aliases: &aliases, findings: Vec::new() };
 
-        // finding が1件増える
+        // One finding is added
         checks[0].path(&mut cx, &path_ref_of(&["Command::new"]), PathPos::Callee);
-        assert_eq!(cx.findings.len(), 1, "Command::new は報告する");
+        assert_eq!(cx.findings.len(), 1, "Command::new is reported");
 
-        // finding が増えない
+        // No finding is added
         checks[0].path(&mut cx, &path_ref_of(&["fs::write"]), PathPos::Callee);
-        assert_eq!(cx.findings.len(), 1, "fs::write は報告しない");
+        assert_eq!(cx.findings.len(), 1, "fs::write is not reported");
 
-        // finding が増えない (既定の空実装が呼ばれる)
+        // No finding is added (the empty default implementation is called)
         let item = syn::parse_str::<syn::ItemExternCrate>("extern crate ureq;").unwrap();
         checks[0].extern_crate(&mut cx, &item);
-        assert_eq!(cx.findings.len(), 1, "既定の空実装が呼ばれる");
+        assert_eq!(cx.findings.len(), 1, "the empty default implementation is called");
     }
 
-    /// 構文ごとに，届く通知の種類と順番を確認する
+    /// Checks the kind and order of notifications for each syntax.
     #[test]
     fn visitor_notifies_checks() {
-        // [(src, 期待値)]
+        // [(src, expected)]
         let cases: [(&str, &[&str]); 11] = [
             ("fn main() {}", &[]),
             ("fn f(c: Command) {}", &["Command Other"]),
@@ -803,10 +839,10 @@ mod tests {
         }
     }
 
-    /// ルールが報告した `finding` を `run()` が返す
+    /// Checks that `run()` returns the `finding`s reported by the rules.
     #[test]
     fn run_returns_reported_findings() {
-        // (src, 期待値(件数))
+        // (src, expected message, expected count)
         let (src, want_message, want_count) = ("fn m() { Command::new(x); }", "Command::new", 1);
         let file = syn::parse_file(src).unwrap();
         let aliases = Aliases::build(&file);
@@ -820,10 +856,10 @@ mod tests {
         assert_eq!(findings[0].site.as_ref().unwrap().snippet, src);
     }
 
-    /// 空の build script では `finding` が0件になる
+    /// Checks that an empty build script has 0 `finding`s.
     #[test]
     fn judge_empty_build_script() {
-        // (src, 期待値(件数))
+        // (src, expected(count))
         let (src, want_count) = ("fn main() {}", 0);
         let file = syn::parse_file(src).unwrap();
         let aliases = Aliases::build(&file);

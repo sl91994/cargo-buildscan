@@ -1,11 +1,11 @@
-// 外部ファイルの `mod`．読み込まないため，宣言の位置で報告する
+// `mod` in an external file. It is not loaded, so it is reported at the declaration
 mod payload; //~ unanalyzable
 
-// 位置は属性ではなく `mod` の行になる
+// The location is the line of `mod`, not of the attribute
 #[path = "p.rs"]
 mod p; //~ unanalyzable
 
-// マクロの中身は構文木にならないため，トークン列から探す
+// The contents of a macro do not become a syntax tree, so they are searched as a token stream
 cfg_if::cfg_if! {
     if #[cfg(unix)] {
         mod imp_unix; //~ unanalyzable

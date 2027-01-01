@@ -1,4 +1,4 @@
-// 最小の fixture: 既知の HTTP クレートの呼び出し
+// Minimal fixture: a call to a known HTTP crate
 fn main() {
     let _ = ureq::get("https://example.invalid/x").call(); //~ net
 }

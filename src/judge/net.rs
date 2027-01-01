@@ -1,28 +1,30 @@
+//! The `net` rule. The watched names are in `config::net`.
+
 use crate::{
     config::net::{HTTP_CRATES, MODULES},
     judge::{Check, Context, Finding, PathPos, PathRef, Rule},
     names,
 };
 
-/// `net`: ネットワークの使用を報告するルール
+/// `net`: rule that reports use of the network.
 pub struct Net;
 
 impl Check for Net {
-    /// 監視対象のモジュールかHTTPクレートを指すパスを報告する
+    /// Reports paths that refer to a watched module or an HTTP crate.
     fn path(&self, cx: &mut Context, path: &PathRef, pos: PathPos) {
         let matched_module = MODULES.iter().any(|module| path.starts_with(module));
         let matched_http = uses_http_crate(path, pos);
 
         if matched_http || matched_module {
             let message = match &pos {
-                PathPos::Use => format!("use {}", path.display), // display に use は含まれないため，use を先頭に付加する
+                PathPos::Use => format!("use {}", path.display), // display lacks `use`, so prepend it
                 _ => path.display.clone(),
             };
             cx.report(Rule::Net, path.span, message);
         }
     }
 
-    /// 既知のHTTPクレートの `extern crate` を報告する
+    /// Reports `extern crate` of a known HTTP crate.
     fn extern_crate(&self, cx: &mut Context, item: &syn::ItemExternCrate) {
         let name = names::ident_name(&item.ident);
         let matched_http = HTTP_CRATES.contains(&name.as_str());
@@ -33,9 +35,11 @@ impl Check for Net {
     }
 }
 
-/// いずれかの候補が既知のHTTPクレートのパスか
-/// - 検知条件: 候補の先頭が `HTTP_CRATES` にあり，かつ (`pos == PathPos::Use` または候補が2セグメント以上)
-/// - ただし，1セグメントの値は変数 (`let curl = ..`) なので除く
+/// Whether any candidate is a path of a known HTTP crate.
+/// - Condition: the start of the candidate is in `HTTP_CRATES`, and either `pos == PathPos::Use` or
+///   the candidate has 2 or more segments.
+/// - A candidate with 1 segment is excluded except in `use`, because it cannot be told apart from a
+///   variable (`let curl = ..`).
 fn uses_http_crate(path: &PathRef, pos: PathPos) -> bool {
     path.candidates.iter().any(|candidate| {
         (pos == PathPos::Use || candidate.len() >= 2)
@@ -43,13 +47,13 @@ fn uses_http_crate(path: &PathRef, pos: PathPos) -> bool {
     })
 }
 
-/// build-dependency にある既知のHTTPクレートを，位置なしの `finding` にする
+/// Makes each known HTTP crate in the build-dependencies a `finding` without a location.
 pub fn check_build_deps(build_deps: &[&str]) -> Vec<Finding> {
     let mut findings: Vec<Finding> = Vec::new();
     for dep_name in build_deps {
         let normalized = normalize(dep_name);
 
-        // HTTP_CRATES と正規化した dep_name が一致した場合のみ報告する
+        // Report only if the normalized dep_name matches HTTP_CRATES
         if HTTP_CRATES.contains(&normalized.as_str()) {
             let finding = Finding::without_location(
                 Rule::Net,
@@ -63,7 +67,7 @@ pub fn check_build_deps(build_deps: &[&str]) -> Vec<Finding> {
     findings
 }
 
-/// パッケージ名の `-` を `_` に揃える (`http-req` -> `http_req`)
+/// Changes `-` in a package name to `_` (`http-req` -> `http_req`).
 fn normalize(name: &str) -> String {
     name.replace("-", "_")
 }
@@ -80,8 +84,8 @@ mod tests {
         source::Source,
     };
 
-    /// `src` を `Net` だけで判定し，`[(列, message)]` を返す
-    /// - 例: `fn m() { ureq::get(url); }` -> `[(10, "ureq::get")]`
+    /// Judges `src` with `Net` only, and returns `[(column, message)]`.
+    /// - Example: `fn m() { ureq::get(url); }` -> `[(10, "ureq::get")]`
     fn net_findings(src: &str) -> Vec<(usize, String)> {
         let mut result: Vec<(usize, String)> = Vec::new();
         let file = syn::parse_file(src).unwrap();
@@ -101,11 +105,11 @@ mod tests {
         result
     }
 
-    /// パスと `extern crate` の該当・非該当
+    /// Paths and `extern crate` that are reported and not reported.
     #[test]
     fn reports_network_usage() {
         let cases: &[(&str, &[(usize, &str)])] = &[
-            // 監視対象のモジュール
+            // Watched modules
             (
                 "fn m() { std::net::TcpStream::connect(a); }",
                 &[(10, "std::net::TcpStream::connect")],
@@ -121,7 +125,7 @@ mod tests {
                 "extern crate std as s; fn m() { s::net::TcpStream::connect(a); }",
                 &[(33, "s::net::TcpStream::connect")],
             ),
-            // HTTPクレート
+            // HTTP crates
             ("fn m() { ureq::get(url); }", &[(10, "ureq::get")]),
             ("fn m() { let f = ureq::get; }", &[(18, "ureq::get")]),
             ("use ureq;", &[(5, "use ureq")]),
@@ -132,14 +136,14 @@ mod tests {
                 "extern crate ureq as u; fn m() { u::get(url); }",
                 &[(14, "extern crate ureq"), (34, "u::get")],
             ),
-            // 非該当
+            // Not reported
             ("use std::io;", &[]),
-            ("fn m() { my::net::f(); }", &[]), // 先頭が std ではない
-            ("fn m() { x::reqwest::get(); }", &[]), // 先頭がクレート名ではない
-            ("fn m() { let curl = 1; f(curl); }", &[]), // 変数
-            ("extern crate std as s;", &[]),   // HTTP クレートではない
-            ("extern crate internet;", &[]),   // 部分一致ではない
-            (r#"fn m() { println!("{:?}", ureq::get(url)); }"#, &[]), // マクロの中は解析しない
+            ("fn m() { my::net::f(); }", &[]), // does not start with std
+            ("fn m() { x::reqwest::get(); }", &[]), // does not start with the crate name
+            ("fn m() { let curl = 1; f(curl); }", &[]), // variable
+            ("extern crate std as s;", &[]),   // not an HTTP crate
+            ("extern crate internet;", &[]),   // not a partial match
+            (r#"fn m() { println!("{:?}", ureq::get(url)); }"#, &[]), // macro contents are not analyzed
         ];
 
         for (src, want) in cases {
@@ -150,19 +154,19 @@ mod tests {
         }
     }
 
-    /// build-dependency の該当・非該当と，`message` に元の名前が残ること
+    /// Checks which build-dependencies are reported, and that `message` keeps the original name.
     #[test]
     fn check_build_deps_reports_http_crates() {
         let cases: &[(&[&str], &[&str])] = &[
-            // 非該当
+            // Not reported
             (&[], &[]),
             (&["cc", "serde"], &[]),
-            (&["curl-sys"], &[]), // 部分一致ではない
-            // 該当
+            (&["curl-sys"], &[]), // not a partial match
+            // Reported
             (&["reqwest"], &["build-dependency `reqwest`"]),
-            (&["http-req"], &["build-dependency `http-req`"]), // 照合は正規化後，表示は元の名前
+            (&["http-req"], &["build-dependency `http-req`"]), // matched after normalizing, shown as is
             (&["http_req"], &["build-dependency `http_req`"]),
-            // 該当するものだけを，渡した順に返す
+            // Returns only those that match, in the order given
             (
                 &["cc", "reqwest", "http-req"],
                 &["build-dependency `reqwest`", "build-dependency `http-req`"],
@@ -174,7 +178,7 @@ mod tests {
             let messages: Vec<&str> = findings.iter().map(|f| f.message.as_str()).collect();
             assert_eq!(messages, *want, "{build_deps:?}");
 
-            // メタデータによる判定のため，位置を持たない
+            // Has no location, because it is judged from metadata
             for finding in &findings {
                 assert_eq!(finding.rule, Rule::Net, "{build_deps:?}");
                 assert_eq!(finding.file, "Cargo.toml", "{build_deps:?}");

@@ -1,3 +1,9 @@
+//! Name matching: the table of `use` aliases, and the detection of glob imports and renamed
+//! `include!` macros that become `unanalyzable`.
+//!
+//! `syn` does not resolve names, so the start of a path is replaced using this table before it is
+//! matched.
+
 use std::collections::HashMap;
 
 use syn::{UseTree, ext::IdentExt};
@@ -8,57 +14,67 @@ use crate::{
     source::Source,
 };
 
-/// パスの区切り文字
+/// Separator of paths.
 pub const SEPARATOR: &str = "::";
-/// パスのセグメント列 (識別子のみ．ジェネリクス引数，先頭の `::`，`r#` は除く)
+/// Segments of a path (identifiers only, without generic arguments, the leading `::`, or `r#`).
 pub type Segments = Vec<String>;
 
-/// 連鎖の解決で，1回に作るパスの数の上限
+/// Maximum number of paths created in one round of resolving chains.
 const MAX_CHAINED_PATHS: usize = 16 * 1024;
-/// 連鎖した別名をたどる回数の上限
+/// Maximum number of rounds of following chained aliases.
 const MAX_CHAIN_ROUNDS: usize = 4;
-/// 1つの名前に対して保持する候補数の上限 (循環した別名による候補数の爆発を防ぐ)
+/// Maximum number of candidates kept for one name (prevents circular aliases from causing an
+/// explosion of candidates).
 const MAX_CANDIDATES: usize = 64;
 
-/// `syn::Path` をセグメント列にする (例: `std::string::String` -> `vec!["std", "string", "String"]`)
+/// Converts a `syn::Path` to segments
+/// (example: `std::string::String` -> `vec!["std", "string", "String"]`).
 ///
-/// - 先頭の `::` は除く
+/// - The leading `::` is removed.
 pub fn segments(path: &syn::Path) -> Segments {
     path.segments.iter().map(|s| ident_name(&s.ident)).collect::<Segments>()
 }
 
-/// 識別子を照合用の文字列にする．`r#fs` と `fs` は同じ名前を指すため，`r#` を除く
+/// Converts an identifier to a string for matching. `r#` is removed, because `r#fs` and `fs` are
+/// the same name.
 pub(crate) fn ident_name(ident: &syn::Ident) -> String {
     ident.unraw().to_string()
 }
 
-/// `path` の先頭が `prefix` に一致するか照合する (セグメント単位)
+/// Checks whether the start of `path` matches `prefix` (by segment).
 pub(crate) fn starts_with(path: &[String], prefix: &[&str]) -> bool {
-    // path の先頭から prefix と同じ長さで切り出す
+    // Take the same length as prefix from the start of path
     let head = path.get(..prefix.len());
-    // prefix と先頭比較する
+    // Compare it with prefix
     head.is_some_and(|h| h == prefix)
 }
 
-/// `path` の末尾が `suffix` に一致するか照合する (セグメント単位)
+/// Checks whether the end of `path` matches `suffix` (by segment).
 pub(crate) fn ends_with(path: &[String], suffix: &[&str]) -> bool {
-    // suffix の方が長い場合は末尾一致が起き得ないため false を返す
+    // If suffix is longer, the end cannot match, so return false
     let Some(start) = path.len().checked_sub(suffix.len()) else { return false };
-    // start から末尾までを切り出し，suffix と比較する
+    // Take everything from start to the end and compare it with suffix
     path.get(start..).is_some_and(|tail| tail == suffix)
 }
 
-/// 名前 -> 完全パスの表 (例: `String` -> `std::string::String`)
+/// Table of name -> paths that it may refer to (example: `String` -> `std::string::String`).
+/// - Scopes are not distinguished. Names from every function and inline `mod` go into one table, so
+///   a name can have more than one candidate.
+/// - Only the first segment of a path is looked up, so aliases used through `self::`, `crate::`, or
+///   an inline `mod` (`self::C::new`) are not resolved.
 #[derive(Debug, Default)]
 pub struct Aliases {
-    /// 名前から対応する完全パス候補への対応表
+    /// Maps a name to its candidate paths (as written in `use` / `extern crate`, and after
+    /// resolving chains).
     map: HashMap<String, Vec<Segments>>,
-    /// 候補数か連鎖の回数の上限により，登録しきれなかった候補があるか
+    /// Whether some candidates could not be registered because of a limit (`MAX_CANDIDATES`,
+    /// `MAX_CHAIN_ROUNDS`, or `MAX_CHAINED_PATHS`).
     truncated: bool,
 }
 
 impl Aliases {
-    /// ファイル全体 (関数内，インライン mod 内を含む) の `use` / `extern crate` から表を作る
+    /// Builds the table from every `use` / `extern crate` in the file (including those inside
+    /// functions and inline mods).
     pub fn build(file: &syn::File) -> Self {
         let items = collect(file);
         let mut aliases = Self::default();
@@ -67,19 +83,20 @@ impl Aliases {
             for UseEntry { path, kind, .. } in flatten_use(item) {
                 match kind {
                     UseKind::Name => {
-                        // キーをセグメントの末尾要素，値を path 全体として登録
+                        // Register the last segment as the key and the whole path as the value
                         if let Some(name) = path.last().cloned() {
                             aliases.insert(name, path);
                         }
                     }
                     UseKind::Rename(r) => {
-                        // (as _) は無視
+                        // Ignore (as _)
                         if r != "_" {
                             aliases.insert(r, path);
                         }
                     }
                     UseKind::Glob => {
-                        // Glob ではどの名前が持ち込まれるか不明であり，キーを決定できないため登録しない
+                        // Not registered, because a glob does not tell which names it brings in, so
+                        // there is no key
                     }
                 }
             }
@@ -97,13 +114,14 @@ impl Aliases {
             }
         }
 
-        // 別名連鎖の解決を行う
+        // Resolve chains of aliases
         aliases.resolve_chains();
 
         aliases
     }
 
-    /// 先頭のセグメントを表で置き換えた候補を全て返す．元のパスも候補に含める
+    /// Returns all candidates with the first segment replaced using the table. The original path is
+    /// also included.
     pub fn expand(&self, path: &[String]) -> Vec<Segments> {
         let mut out = vec![path.to_vec()];
         let Some((head, rest)) = path.split_first() else { return out };
@@ -115,19 +133,20 @@ impl Aliases {
         out
     }
 
-    /// 上限により，照合しきれない名前があるか．`true` なら見落としがあり得る
+    /// Whether some names cannot be fully matched because of the limits. If `true`, there may be
+    /// misses.
     pub fn is_truncated(&self) -> bool {
         self.truncated
     }
 
-    /// 別名の値がさらに別名で始まる連鎖の解決
-    /// 例: `use std::process as p; use p::Command;`
+    /// Resolves chains, where the value of an alias starts with another alias.
+    /// Example: `use std::process as p; use p::Command;`
     fn resolve_chains(&mut self) {
         for _ in 0..MAX_CHAIN_ROUNDS {
             let mut changed = false;
 
             let chained_paths = self.chained_paths();
-            // 上限に達していたら，未登録ありのフラグを立てて打ち切る
+            // If the limit has been reached, set the flag for unregistered candidates and stop
             if chained_paths.len() >= MAX_CHAINED_PATHS {
                 self.truncated = true;
                 return;
@@ -137,20 +156,22 @@ impl Aliases {
                 changed |= self.insert(name, path);
             }
 
-            // 何も増えなければ，最後までたどれている
+            // If nothing was added, every chain has been followed to the end
             if !changed {
                 return;
             }
         }
 
-        // 件数が上限に達している，または is_new() なものが残っている場合 truncated にする
+        // Set truncated if the limit has been reached or if anything that is_new() remains
         let chained_paths = self.chained_paths();
         self.truncated |= chained_paths.len() >= MAX_CHAINED_PATHS
             || chained_paths.iter().any(|(name, path)| self.is_new(name, path));
     }
 
-    /// 登録済みのパスの先頭を，もう1段だけ別名で置き換えた (名前, パス) の一覧を返す (登録済みのものも含む)
-    /// - 例: `p -> std::process` と `Command -> p::Command` -> `(Command, std::process::Command)`
+    /// Returns a list of (name, path) in which the start of each registered path is replaced by an
+    /// alias for just one more step (including those already registered).
+    /// - Example: `p -> std::process` and `Command -> p::Command` ->
+    ///   `(Command, std::process::Command)`
     fn chained_paths(&self) -> Vec<(String, Segments)> {
         let mut found = Vec::new();
 
@@ -158,19 +179,21 @@ impl Aliases {
             for path in paths {
                 let Some((head, rest)) = path.split_first() else { continue };
 
-                // 先頭が自分自身ならスキップ (use foo::foo; が foo::foo::foo... となるのを防ぐ)
+                // Skip if it starts with itself (keeps use foo::foo; from becoming
+                // foo::foo::foo...)
                 if head == name {
                     continue;
                 }
 
                 for cand in self.map.get(head).into_iter().flatten() {
-                    // 置き換え済みならスキップ
-                    // (use time::{time, Duration}; の Duration が time::time::time::...::Duration と伸び続けるのを防ぐ)
+                    // Skip if it has already been replaced
+                    // (keeps Duration in use time::{time, Duration}; from growing into
+                    // time::time::time::...::Duration)
                     if path.starts_with(cand) {
                         continue;
                     }
 
-                    // 連鎖解決のパス数の上限に達したら，そこで打ち切って返す
+                    // If the limit on paths for resolving chains is reached, stop and return
                     if found.len() >= MAX_CHAINED_PATHS {
                         return found;
                     }
@@ -183,18 +206,19 @@ impl Aliases {
         found
     }
 
-    /// `name` -> `path` が，登録すべき新しい候補か
+    /// Whether `name` -> `path` is a new candidate that should be registered.
     fn is_new(&self, name: &str, path: &Segments) -> bool {
-        // 自己写像 (use foo; -> foo -> [foo]) は登録しない
-        // 名前は同じだがセグメントが1ではない (use foo::foo; -> foo -> [foo, foo]) を正常に判断するため，path.len() == 1 を付ける
+        // Do not register a self-mapping (use foo; -> foo -> [foo])
+        // path.len() == 1 is needed to handle a path with the same name but more than 1 segment
+        // (use foo::foo; -> foo -> [foo, foo])
         let is_self_map = path.len() == 1 && path[0] == name;
 
         !is_self_map && !self.map.get(name).is_some_and(|paths| paths.contains(path))
     }
 
-    /// 重複を避けて `name` -> `path` を登録する．新規追加で `true` を返す
+    /// Registers `name` -> `path` without duplicates. Returns `true` if it was newly added.
     fn insert(&mut self, name: String, path: Segments) -> bool {
-        // 重複を打ち切りに数えないよう，上限より先に調べる
+        // Check this before the limit, so that duplicates are not counted as truncation
         if !self.is_new(&name, &path) {
             return false;
         }
@@ -211,28 +235,30 @@ impl Aliases {
     }
 }
 
-/// 単一の `use` の絶対パス
+/// A single item of a `use` statement.
 pub struct UseEntry {
-    /// 完全パス．`self` は親のパスになる (`use std::process::{self}` -> `std::process`)
+    /// Path including the prefixes of groups. Aliases are not replaced (`use p::Command;` ->
+    /// `p::Command`). `self` becomes the parent path (`use std::process::{self}` ->
+    /// `std::process`).
     pub path: Segments,
-    /// `use` 変数の種類
+    /// Kind of the `use` item.
     pub kind: UseKind,
-    /// 末尾のセグメント (`self` ならそのトークン，グロブなら `*`) の span
+    /// Span of the last segment (the token itself for `self`, or `*` for a glob).
     pub span: proc_macro2::Span,
 }
 
-/// `use` の変数の種類
+/// Kind of a `use` item.
 #[derive(Debug, PartialEq, Eq)]
 pub enum UseKind {
-    /// `use a::b` (束縛名はパスの末尾)
+    /// `use a::b` (the bound name is the end of the path).
     Name,
     /// `use a::b as c;`
     Rename(String),
-    /// `use a::b::*` (path は `a::b`)
+    /// `use a::b::*` (path is `a::b`).
     Glob,
 }
 
-/// `UseTree` を prefix のスタックを持って再帰で辿り，`UseEntry` の一覧を返す
+/// Walks a `UseTree` recursively with a stack of prefixes, and returns a list of `UseEntry`.
 pub fn flatten_use(item: &syn::ItemUse) -> Vec<UseEntry> {
     fn walk(tree: &UseTree, prefix: &mut Segments, entries: &mut Vec<UseEntry>) {
         match tree {
@@ -262,7 +288,7 @@ pub fn flatten_use(item: &syn::ItemUse) -> Vec<UseEntry> {
                 entries.push(UseEntry {
                     path,
                     kind: UseKind::Rename(ident_name(&use_rename.rename)),
-                    span: use_rename.ident.span(), // as <別名> の位置ではなく，元のパス名の位置を使用する
+                    span: use_rename.ident.span(), // position of the original name, not the alias
                 });
             }
             UseTree::Glob(use_glob) => {
@@ -285,34 +311,34 @@ pub fn flatten_use(item: &syn::ItemUse) -> Vec<UseEntry> {
     entries
 }
 
-/// グロブインポートを禁止しているモジュールであるか
+/// Whether glob imports from the module are forbidden.
 fn is_glob_forbidden(path: &Segments) -> bool {
-    // GLOB_FORBIDDEN_MODULES のどれかと完全一致
+    // Exactly matches one of GLOB_FORBIDDEN_MODULES
     let found_mod = GLOB_FORBIDDEN_MODULES.iter().any(|module| path == module);
 
-    // GLOB_FORBIDDEN_PREFIXES のどれかで始まる
+    // Starts with one of GLOB_FORBIDDEN_PREFIXES
     let found_prefix = GLOB_FORBIDDEN_PREFIXES.iter().any(|p| starts_with(path, p));
 
     found_mod || found_prefix
 }
 
-/// 禁止されたモジュールからのグロブインポートを `unanalyzable` にする
+/// Makes glob imports from forbidden modules `unanalyzable`.
 pub fn forbidden_globs(file: &syn::File, aliases: &Aliases, source: &Source) -> Vec<Finding> {
     let mut findings = Vec::new();
 
     for item in collect(file).uses {
         for entry in flatten_use(item) {
-            // Glob でなければスキップ
+            // Skip if it is not a glob
             if entry.kind != UseKind::Glob {
                 continue;
             }
 
-            // どれも該当しなければスキップ
+            // Skip if none of them match
             if !(aliases.expand(&entry.path).iter().any(is_glob_forbidden)) {
                 continue;
             }
 
-            // finding を作る
+            // Create the finding
             let message =
                 format!("use {}::*; (glob import is not analyzed)", entry.path.join("::"));
             findings.push(Finding::at(Rule::Unanalyzable, source, entry.span, message));
@@ -322,10 +348,12 @@ pub fn forbidden_globs(file: &syn::File, aliases: &Aliases, source: &Source) -> 
     findings
 }
 
-/// `include!` 類を改名する `use` を `unanalyzable` にする
-/// - 改名後の呼び出し (`inc!(..)`) は名前で照合できず，マクロの中にあれば見えないため，`use` の時点で報告する
-/// - 自前の `mod` で再公開したものも捉えるため，パスの末尾だけで照合する
-/// - 例: `use std::include as inc;` -> 1件，`use std::include;` -> 0件 (呼び出し側で検出できる)
+/// Makes a `use` that renames one of the `include!` family `unanalyzable`.
+/// - The renamed call (`inc!(..)`) cannot be matched by name, and cannot be seen inside a macro, so
+///   it is reported at the `use`.
+/// - Only the end of the path is matched, to also catch macros re-exported through the crate's own
+///   `mod`.
+/// - Example: `use std::include as inc;` -> 1, `use std::include;` -> 0 (detected at the call)
 pub fn renamed_includes(file: &syn::File, source: &Source) -> Vec<Finding> {
     let mut findings = Vec::new();
 
@@ -336,7 +364,7 @@ pub fn renamed_includes(file: &syn::File, source: &Source) -> Vec<Finding> {
             let is_include =
                 entry.path.last().is_some_and(|name| INCLUDE_MACROS.contains(&name.as_str()));
 
-            // `as _` は名前を束縛しないため，呼び出せない
+            // `as _` does not bind a name, so it cannot be called
             if !is_include || rename == "_" {
                 continue;
             }
@@ -352,7 +380,7 @@ pub fn renamed_includes(file: &syn::File, source: &Source) -> Vec<Finding> {
     findings
 }
 
-/// ファイル内の全ての use / extern crate への参照を集める
+/// Collects references to every use / extern crate in the file.
 #[derive(Default)]
 struct UseItems<'ast> {
     uses: Vec<&'ast syn::ItemUse>,
@@ -360,7 +388,7 @@ struct UseItems<'ast> {
 }
 
 impl<'ast> syn::visit::Visit<'ast> for UseItems<'ast> {
-    // push するだけ
+    // Just push
     fn visit_item_use(&mut self, i: &'ast syn::ItemUse) {
         self.uses.push(i);
     }
@@ -370,9 +398,11 @@ impl<'ast> syn::visit::Visit<'ast> for UseItems<'ast> {
     }
 }
 
+/// Collects every `use` / `extern crate` in the file, including those inside functions and inline
+/// mods, but not those inside macros.
 fn collect(file: &syn::File) -> UseItems<'_> {
     let mut items = UseItems::default();
-    // ファイルの全 item を既定の走査で巡回し，use のときだけ visit_item_use() が呼ばれる
+    // Visit every item in the file with the default walk. visit_item_use() is called only for use
     syn::visit::visit_file(&mut items, file);
     items
 }
@@ -389,53 +419,55 @@ mod tests {
     };
     use syn::{parse_file, parse_str};
 
-    /// `src` をパースし，別名表を作る
+    /// Parses `src` and builds the alias table.
     fn build(src: &str) -> Aliases {
         Aliases::build(&parse_file(src).unwrap())
     }
 
-    /// `src` をパースし，`forbidden_globs()` の結果を返す
+    /// Parses `src` and returns the result of `forbidden_globs()`.
     fn globs(src: &str) -> Vec<Finding> {
         let file = parse_file(src).unwrap();
         let source = Source::new("build.rs".to_string(), src.to_string());
         forbidden_globs(&file, &Aliases::build(&file), &source)
     }
 
-    /// `src` をパースし，`renamed_includes()` の結果を返す
+    /// Parses `src` and returns the result of `renamed_includes()`.
     fn renames(src: &str) -> Vec<Finding> {
         let file = parse_file(src).unwrap();
         let source = Source::new("build.rs".to_string(), src.to_string());
         renamed_includes(&file, &source)
     }
 
-    /// `n` 個の異なる候補を持つ `f` を作り，最後に `last` を続ける
-    /// 例: `(2, "use std::fs as f;")` -> `"use a0::x as f; use a1::x as f; use std::fs as f;"`
+    /// Creates an `f` with `n` different candidates, followed by `last`.
+    /// Example: `(2, "use std::fs as f;")` -> `"use a0::x as f; use a1::x as f; use std::fs as f;"`
     fn colliding(n: usize, last: &str) -> String {
         (0..n).map(|i| format!("use a{i}::x as f; ")).collect::<String>() + last
     }
 
-    /// `a0` から `an` まで，`n` 段の別名の連鎖を作る
-    /// 例: `2` -> `"use std::fs as a0; use a0 as a1; use a1 as a2;"`
+    /// Creates a chain of aliases with `n` steps, from `a0` to `an`.
+    /// Example: `2` -> `"use std::fs as a0; use a0 as a1; use a1 as a2;"`
     fn chain(n: usize) -> String {
         let links: String = (0..n).map(|i| format!("use a{i} as a{}; ", i + 1)).collect();
         format!("use std::fs as a0; {links}")
     }
 
-    /// `src` をパースし，`Aliases::build` の `expand(&args(path))` の結果に `segs(want)` が含まれるかを返す
-    /// 入力例: `expands_to("use std::process::Command as C;", "C::new", "std::process::Command::new")`
+    /// Parses `src` and returns whether the result of `expand(&args(path))` on `Aliases::build`
+    /// contains `segs(want)`.
+    /// Example input:
+    /// `expands_to("use std::process::Command as C;", "C::new", "std::process::Command::new")`
     fn expands_to(src: &str, path: &str, want: &str) -> bool {
         build(src).expand(&segs(path)).contains(&segs(want))
     }
 
-    /// `"std::fs"` を `::` で分割して，`Segments` にする
+    /// Splits `"std::fs"` at `::` into `Segments`.
     fn segs(s: &str) -> Segments {
         s.split(SEPARATOR).map(String::from).collect()
     }
 
-    /// `flatten_use()` が構文を正しく分解できるか
+    /// Checks that `flatten_use()` breaks down the syntax correctly.
     #[test]
     fn test_flatten_use() {
-        // (入力, 期待値([path, kind]))
+        // (input, expected([path, kind]))
         let cases: &[(&str, &[(&str, UseKind)])] = &[
             ("use a::b;", &[("a::b", UseKind::Name)]),
             ("use a::b as c;", &[("a::b", UseKind::Rename("c".to_string()))]),
@@ -461,11 +493,11 @@ mod tests {
         }
     }
 
-    /// `segments()` が先頭の `::`，ジェネリクス引数，`r#` を弾くこと
-    /// 例: `::std::vec::Vec::<u8>::new` -> `std::vec::Vec::new`
+    /// Checks that `segments()` drops the leading `::`, generic arguments, and `r#`.
+    /// Example: `::std::vec::Vec::<u8>::new` -> `std::vec::Vec::new`
     #[test]
     fn segments_drops_leading_colon_generics_and_raw_prefix() {
-        // (入力, 期待値)
+        // (input, expected)
         let cases: [(&str, &str); 5] = [
             ("std::fs::write", "std::fs::write"),
             ("::std::fs::write", "std::fs::write"),
@@ -480,7 +512,7 @@ mod tests {
         }
     }
 
-    /// `collect()` が関数内とインラインmodまで到達すること
+    /// Checks that `collect()` reaches inside functions and inline mods.
     #[test]
     fn collect_finds_nested_uses() {
         let file = syn::parse_file(
@@ -497,7 +529,7 @@ mod tests {
         assert_eq!(items.externs.len(), 1);
     }
 
-    /// 別名連鎖が最後まで辿られること
+    /// Checks that chains of aliases are followed to the end.
     #[test]
     fn resolve_chains_follows_aliases() {
         const WANT: &str = "std::process::Command::new";
@@ -505,10 +537,10 @@ mod tests {
         // [(src, path)]
         let cases = [
             ("use std::process as p; use p::Command;", "Command::new"),
-            ("use p::Command; use std::process as p;", "Command::new"), // 逆順
-            ("use std as s; use s::process as p; use p::Command as C;", "C::new"), // 3段の連鎖
+            ("use p::Command; use std::process as p;", "Command::new"), // reverse order
+            ("use std as s; use s::process as p; use p::Command as C;", "C::new"), // chain of 3 steps
             ("extern crate std as s; use s::process::Command;", "Command::new"),
-            ("use std::process::Command; mod m { use x as std; }", "Command::new"), // 元の候補が残る
+            ("use std::process::Command; mod m { use x as std; }", "Command::new"), // original candidate remains
         ];
 
         for (src, path) in cases {
@@ -516,21 +548,22 @@ mod tests {
         }
     }
 
-    /// 別名連鎖が循環時に停止すること
+    /// Checks that circular chains of aliases stop.
     #[test]
     fn resolve_chains_stops_on_cycle() {
-        // 自分自身で始まる値は辿らないため，候補は増えない
+        // A value that starts with itself is not followed, so the candidates do not increase
         let aliases = build("use foo::foo;");
         assert_eq!(aliases.map["foo"], vec![segs("foo::foo")]);
 
-        // 互いを指す循環は回数の上限で止まる (build() が戻れば成功)
+        // A cycle that refers to each other stops at the limit on rounds (success if build()
+        // returns)
         build("use a::b; use b::a;");
     }
 
-    /// 候補数が上限を超えないこと
+    /// Checks that the number of candidates does not exceed the limit.
     #[test]
     fn resolve_chains_caps_candidates() {
-        // a と b が互いを指す候補を3つずつ持つ
+        // a and b each have 3 candidates that refer to the other
         let aliases = build(
             r#"
         use b::x as a; use b::y as a; use b::z as a;
@@ -543,15 +576,15 @@ mod tests {
         }
     }
 
-    /// 候補数の上限を超えたときだけ，打ち切りとして記録されること
+    /// Checks that truncation is recorded only when the limit on candidates is exceeded.
     #[test]
     fn truncated_by_candidates() {
         let full = MAX_CANDIDATES;
-        // [(src, 期待値)]
+        // [(src, expected)]
         let cases = [
-            (colliding(full - 1, "use std::fs as f;"), false), // 上限ちょうど
+            (colliding(full - 1, "use std::fs as f;"), false), // exactly the limit
             (colliding(full, "use std::fs as f;"), true),
-            (colliding(full, "use a0::x as f;"), false), // 重複は数えない
+            (colliding(full, "use a0::x as f;"), false), // duplicates are not counted
         ];
 
         for (i, (src, want)) in cases.iter().enumerate() {
@@ -559,29 +592,30 @@ mod tests {
         }
     }
 
-    /// 連鎖をたどりきれなかったときだけ，打ち切りとして記録されること
+    /// Checks that truncation is recorded only when a chain could not be followed to the end.
     #[test]
     fn truncated_by_chain() {
-        // [(src, 期待値)]
+        // [(src, expected)]
         let cases = [
             ("use std::process as p; use p::Command;".to_string(), false),
             (chain(4), false),
             (chain(40), true),
-            // クレートと同名の項目: 同じ置き換えの繰り返しは，連鎖に数えない
+            // An item with the same name as its crate: repeating the same replacement is not a
+            // chain
             ("use time::{time, Duration};".to_string(), false),
             ("use quote::{self, quote, format_ident};".to_string(), false),
-            ("use a::b; use b::a;".to_string(), true), // 互いを指す循環は終わらない
+            ("use a::b; use b::a;".to_string(), true), // a cycle that refers to each other never ends
         ];
 
         for (src, want) in &cases {
             assert_eq!(build(src).is_truncated(), *want, "{src}");
         }
 
-        // 打ち切られなければ，最後の名前まで解決できている
+        // Without truncation, even the last name is resolved
         assert!(expands_to(&chain(4), "a4::write", "std::fs::write"));
     }
 
-    /// 別名が完全パスに展開されること
+    /// Checks that aliases are expanded to full paths.
     #[test]
     fn expand_resolves_aliases() {
         // [(src, path, want)]
@@ -591,12 +625,12 @@ mod tests {
             ("use std::process::{self};", "process::Command", "std::process::Command"),
             ("use std::process::{self as p};", "p::Command", "std::process::Command"),
             ("extern crate ureq as u;", "u::get", "ureq::get"),
-            // `r#` は除く
+            // `r#` is removed
             ("use std::r#process::r#Command as r#C;", "C::new", "std::process::Command::new"),
             ("extern crate r#ureq as r#u;", "u::get", "ureq::get"),
-            ("fn main() { use std::fs::write; }", "write", "std::fs::write"), // 関数内
-            ("use std::fs::write;", "std::env::var", "std::env::var"),        // 元のパスが残る
-            // スコープを区別しないため，同名の候補を全て返す
+            ("fn main() { use std::fs::write; }", "write", "std::fs::write"), // inside a function
+            ("use std::fs::write;", "std::env::var", "std::env::var"), // the original path remains
+            // Scopes are not distinguished, so all candidates with the same name are returned
             ("use a::X; mod m { use b::X; }", "X", "a::X"),
             ("use a::X; mod m { use b::X; }", "X", "b::X"),
         ];
@@ -606,13 +640,13 @@ mod tests {
         }
     }
 
-    /// 無関係なパスが展開されないこと
+    /// Checks that unrelated paths are not expanded.
     #[test]
     fn expand_ignores_unrelated_paths() {
         // [(src, path, want)]
         let cases = [
             ("use std::process::Command as C;", "D::new", "std::process::Command::new"),
-            ("use std::fs::write;", "x::write", "x::std::fs::write"), // 先頭以外は置き換えない
+            ("use std::fs::write;", "x::write", "x::std::fs::write"), // only the start is replaced
             ("extern crate self as me;", "me::f", "self::f"),
         ];
 
@@ -621,7 +655,7 @@ mod tests {
         }
     }
 
-    /// `as _` は名前を束縛しないため，登録されないこと
+    /// Checks that `as _` is not registered, because it does not bind a name.
     #[test]
     fn build_ignores_underscore() {
         for src in ["use a::T as _;", "extern crate a as _;"] {
@@ -629,25 +663,25 @@ mod tests {
         }
     }
 
-    /// 禁止されたモジュールからのグロブインポートだけが報告されること
+    /// Checks that only glob imports from forbidden modules are reported.
     #[test]
     fn forbidden_globs_counts() {
-        // [(src, 件数)]
+        // [(src, count)]
         let cases = [
             ("use std::*;", 1),
             ("use std::process::*;", 1),
             ("use std::fs::*;", 1),
             ("use std::env::*;", 1),
-            ("use std::os::unix::prelude::*;", 1), // 配下
+            ("use std::os::unix::prelude::*;", 1), // under the module
             ("use std::{fs::*, io};", 1),
             ("use std::{fs::*, env::*};", 2),
-            ("use std::fs as f; use f::*;", 1), // 別名経由
-            ("use std::r#fs::*;", 1),           // `r#` 付き
+            ("use std::fs as f; use f::*;", 1), // through an alias
+            ("use std::r#fs::*;", 1),           // with `r#`
             ("fn main() { use std::fs::*; }", 1),
             ("use std::collections::*;", 0),
             ("use std::net::*;", 0),
-            ("use std::fs;", 0),        // グロブでない
-            ("use my::std::fs::*;", 0), // 先頭一致でない
+            ("use std::fs;", 0),        // not a glob
+            ("use my::std::fs::*;", 0), // does not match at the start
         ];
 
         for (src, want) in cases {
@@ -655,7 +689,7 @@ mod tests {
         }
     }
 
-    /// 報告の rule，message と位置 (`*` の行・列)
+    /// The rule, message, and location (line and column of `*`) of the report.
     #[test]
     fn forbidden_globs_reports_star_location() {
         let findings = globs("\nuse std::fs::*;");
@@ -669,10 +703,10 @@ mod tests {
         assert_eq!((site.location.line, site.location.column), (2, 14));
     }
 
-    /// `include!` 類を改名する `use` だけが報告されること
+    /// Checks that only a `use` that renames one of the `include!` family is reported.
     #[test]
     fn renamed_includes_counts() {
-        // [(src, 件数)]
+        // [(src, count)]
         let cases = [
             ("use std::include as inc;", 1),
             ("use core::include_str as s;", 1),
@@ -680,15 +714,15 @@ mod tests {
             ("use std::{include as a, include_str as b, fs as c};", 2),
             ("use std::prelude::v1::include as inc;", 1),
             ("use std as s; use s::include as inc;", 1),
-            ("use std::r#include as inc;", 1), // `r#` 付き
+            ("use std::r#include as inc;", 1), // with `r#`
             ("fn main() { use std::include as inc; }", 1),
-            // 自前の mod で再公開したもの (パスは std で始まらない)
+            // Re-exported through the crate's own mod (the path does not start with std)
             ("mod m { pub use std::include; } use m::include as inc;", 1),
-            ("use std::include;", 0), // 改名しなければ，呼び出し側で検出できる
-            ("use std::include as _;", 0), // 名前を束縛しない
-            ("use std::fs as include;", 0), // 改名後の名前は見ない
+            ("use std::include;", 0), // without renaming, detected at the call
+            ("use std::include as _;", 0), // does not bind a name
+            ("use std::fs as include;", 0), // the new name is not checked
             ("use std::includes as inc;", 0),
-            ("use include::x as inc;", 0), // 末尾でない
+            ("use include::x as inc;", 0), // not at the end
         ];
 
         for (src, want) in cases {
@@ -696,7 +730,7 @@ mod tests {
         }
     }
 
-    /// 報告の rule，message と位置 (元のマクロ名の行・列)
+    /// The rule, message, and location (line and column of the original macro name) of the report.
     #[test]
     fn renamed_includes_reports_macro_location() {
         let findings = renames("\nuse std::include as inc;");
@@ -713,30 +747,30 @@ mod tests {
         assert_eq!((site.location.line, site.location.column), (2, 10));
     }
 
-    /// ends_with() のテスト
+    /// Tests for ends_with().
     #[test]
     fn test_ends_with() {
-        // (path, suffix, 期待値)
+        // (path, suffix, expected)
         let cases: &[(&str, &str, bool)] = &[
-            // 一致: 末尾が suffix と一致する
+            // Match: the end matches suffix
             ("a::Command::new", "Command::new", true),
             ("a::b::c", "c", true),
-            // 完全一致: path と suffix が同じ
+            // Exact match: path and suffix are the same
             ("Command::new", "Command::new", true),
             ("a::b::c", "a::b::c", true),
-            // 空の suffix は常に一致する (starts_with と同じ挙動)
+            // An empty suffix always matches (the same behavior as starts_with)
             ("a::b::c", "", true),
             ("", "", true),
-            // suffix の方が長い
+            // suffix is longer
             ("new", "Command::new", false),
             ("a::b::c", "z::a::b::c", false),
             ("", "a", false),
-            // 途中だけ一致: Command::new::x の末尾は x
+            // Matches only in the middle: the end of Command::new::x is x
             ("Command::new::x", "Command::new", false),
-            // セグメント単位で比較: MyCommand::new の末尾は Command ではない
+            // Compared by segment: the end of MyCommand::new is not Command
             ("MyCommand::new", "Command::new", false),
             ("abc", "bc", false),
-            // 不一致
+            // No match
             ("a::b::c", "a::b", false),
             ("a::b::c", "x::b::c", false),
         ];

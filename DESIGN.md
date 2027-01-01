@@ -1,186 +1,351 @@
-# cargo-buildscan 設計 (v0.1)
+# How cargo-buildscan works: an overview (v0.1)
 
-本書は判定ルールとその根拠を定めます．CLI，出力形式，finding の重大度などの外部仕様は [README](README.md) を正とします．
+This document helps people who read or change the code of cargo-buildscan to understand the whole picture. It describes what v0.1 actually does, with a focus on how detection works and how data flows through the program.
+This document is revised as needed with each release.
 
-## 1. 目的と範囲
+For usage, see the [README](README.md). For the development process, see [CONTRIBUTING](CONTRIBUTING.md).
 
-依存クレートの build script を **実行せずに** 静的解析し，**既知の危険な操作** (ネットワーク，実行権限の付与，rustc 以外のプロセス起動，`OUT_DIR` 外と明らかな書き込み) を根拠となるコード位置付きで報告します．
+## 1. Overview
 
-v0.1 は **拒否リスト方式** です．明らかに怪しい操作だけを報告し，それ以外は報告しません．このため「報告されなかったもの = 定型の操作しかしない」とは言えません．定型の操作しかしないことの確認 (許可リスト方式) は v0.2 で導入します (付録)．
-
-v0.1 では以下を扱いません．
-
-- build script 以外の解析 (proc macro，build-dependency のライブラリ側，C ソースや `CMakeLists.txt` などの外部ファイル)．
-- build script のルートファイル以外の読み込み (外部の `mod`，`include!` 類)．読み込まずに `unanalyzable` とします (§3.4)．
-- マクロの中身の解析，値の流れの追跡 (変数をたどらない)．
-- 拒否リスト (§3.3) にない操作．環境変数の読み取り，`OpenOptions`，リンク作成，`exec-arg`，`build-dep`，`macro` などのルールは v0.2 で扱います．
-- ベースライン，JSON 出力，メタデータ由来のシグナル (typosquat 名など)，diff モード，プラットフォームによる絞り込み，ワークスペースメンバーの解析，SARIF 出力．
-
-## 2. 脅威モデル
-
-- **攻撃者**: crates.io に悪性の build script を含むクレートを公開できます (新規公開，またはメンテナアカウントの乗っ取り)．推移的依存の奥に置かれる可能性があります．
-- **v0.1 が想定する攻撃**: 本ツールを意識せずに書かれた悪性の build script (`proc-macro1` 型)．**ルールを知る攻撃者による回避には耐えません．** マクロの中や変数経由に操作を置くだけで回避できます (§2.1)．
-- **信頼するもの**: `cargo`，crates.io のインデックス，利用者自身の環境変数と cargo の設定 (`RUSTFLAGS` など)．
-- **前提**: 利用者は reported になった build script を実際に読むものとします．
-
-### 2.1 既知の限界
-
-- 拒否リストにない操作は報告しません．ファイルの読み取り，環境変数の読み取り，`OpenOptions` による書き込み，リンク作成，FFI，外部プログラムを指定する引数 (`cc::Build::compiler`，`cargo:rustc-link-arg` など) が該当します．
-- `set-executable` は名前だけで照合するため，`set_mode`，`from_mode`，`set_permissions` がコードに現れない実行権限の付与は報告しません．アーカイブの展開 (`tar`，`zip` など．記録された権限をライブラリの内部で設定する)，`fs::copy` (コピー元の権限を引き継ぐ)，`libc::chmod` などが該当します．
-- マクロの中身は解析しません (`println!("{:?}", Command::new("sh").spawn())` は報告されない)．例外は `fs-write` の書き込み先の式に含まれるマクロで，文字列リテラルだけを拾います (§3.5)．
-- 値の流れを追いません．変数経由の書き込み先 (`let p = "/tmp/x"; fs::write(p, ..)`) は報告しません．
-- 相対パスへの書き込み (`fs::write("src/generated.rs", ..)`) は，`..` を含まなければ報告しません．build script はパッケージルートで実行されるため `OUT_DIR` の外 (パッケージのソース内) に書き込みますが，危険なリテラル (§3.5) に該当しません．
-- `type` エイリアス (`type C = std::process::Command;`) は追跡しません．
-- `use` の別名は，連鎖をたどる回数，1つの名前に対する候補の数，連鎖から作るパスの総数に上限があり，超えた分は照合しません (§3.2)．見落としにしないため，超えたことを `unanalyzable` として報告しますが，どの操作が隠れているかは示しません．
-- build-dependency のライブラリ側に悪性ロジックを置かれると検出できません．
-- 外部ファイル (C ソース，ビルドスクリプト) は解析しません．同梱された実行ファイルの検出は cargo-deny の `[bans.build]` に任せます．
-
-## 3. 判定モデル
-
-### 3.1 方針
-
-1. build script のルートファイル 1 つだけを構文解析します．
-2. 拒否リスト (§3.3) の操作が現れれば finding にします．
-3. 解析しない入力 (§3.4) は `unanalyzable` の finding にします．難しい入力は解析を頑張らず，報告して人間に渡します．
-4. finding が 0 件の build script を **recognized** とします．recognized は「既知の危険な操作が見つからなかった」ことだけを意味します．
-
-監視対象が判定できない形で現れたときの扱いはルールごとに決めます．正当な build script でもよく現れる形 (変数を書き込み先に使うなど) は報告せず，正当な build script ではまれな形 (関数ポインタとしての使用など) は報告します．
-
-### 3.2 名前の照合
-
-syn は名前解決をしないため，次のように近似します．
-
-- ファイルごとに，グロブでない `use` (別名 `as`，入れ子の `{}`，`self` を含む) と `extern crate ... as ...` から，名前 → 完全パスの表を作ります．モジュールのスコープは区別せず，同じ名前に複数の候補があればすべてを照合します．
-- パスの先頭のセグメントを表で置き換えてから照合します (`use std::process::Command as C;` の後の `C::new` は `std::process::Command::new`)．先頭の `::` と，識別子の `r#` (`r#fs` は `fs` と同じ名前) は除きます．
-- 別名の値がさらに別名で始まる場合 (`use std::process as p; use p::Command;`) は，表を作るときにたどって候補に加えます．循環した別名で処理が終わらなくなることと，候補の組み合わせでメモリを使い切ることを防ぐため，たどる回数，1 つの名前に対する候補の数 (64 件)，1 回にたどって作るパスの総数 (16,384 件) に上限を設けます．上限を超えて照合しきれない名前が残れば，`unanalyzable` とします (§3.4)．クレートと同名の項目 (`use time::{time, Duration};`) で同じ置き換えを繰り返すだけのものは，たどりません．
-- 関数と型は **パスの末尾** で照合します (`Command::new` は `std::process::Command::new` にも `x::Command::new` にも一致)．ユーザー定義の同名の型も対象になりますが，過検出側に倒します．
-- モジュールは **パスの先頭** で照合します (`std::net`)．
-- メソッド呼び出しは名前だけで照合します．型推論は行いません．
-- 監視対象のモジュールからのグロブインポートは照合せず，`unanalyzable` とします (§3.4)．
-
-### 3.3 拒否リスト (finding)
-
-重大度は README の表を正とします．重大度は表示順にのみ使い，終了コードには影響しません．
-
-| ID               | 条件                                                                                                                                                                                                                                                  |
-| ---------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `net`            | `std::net`，`std::os::unix::net` の使用 (`use` を含む)．既知の HTTP クレート (`reqwest`，`ureq`，`curl`，`hyper`，`attohttpc`，`minreq` など) のパスと `extern crate`．build-dependency に既知の HTTP クレートを持つこと (メタデータで判定，位置なし) |
-| `set-executable` | 名前が `set_mode`，`from_mode`，`set_permissions` の関数・メソッド・パス                                                                                                                                                                              |
-| `spawn`          | program が §3.5 を満たさない `Command::new`．`Command::new` の呼び出し以外の形での出現                                                                                                                                                                |
-| `fs-write`       | `env::temp_dir`，`env::home_dir` の使用．書き込み系の関数の書き込み先が危険なリテラル (§3.5) を含むこと．書き込み系の関数の呼び出し以外の形での出現                                                                                                   |
-| `unanalyzable`   | §3.4 の入力                                                                                                                                                                                                                                           |
-
-- **書き込み系の関数**: `fs::write`，`File::create` / `create_new`，`fs::copy` (書き込み先は第 2 引数)，`fs::rename` (両方の引数)，`fs::create_dir` / `create_dir_all`，`fs::remove_file` / `remove_dir` / `remove_dir_all`．
-- `env::temp_dir` / `env::home_dir` は，書き込みに使うかどうかによらず報告します．build script の書き込み先は `OUT_DIR` であるべきで，正当な build script ではまれなうえ，変数を経由した書き込み (`let p = env::temp_dir().join("x"); fs::write(&p, ..)`) を値の追跡なしで捉えられるためです．
-- build-dependency の HTTP クレートをメタデータで判定するのは，`Cargo.toml` の改名 (`r = { package = "reqwest" }`) でコード上の名前を変えられるためです．
-- 監視対象の名前，HTTP クレート，書き込み系の関数，危険なリテラル，グロブを禁じるモジュールの一覧は `config.rs` の 1 か所にまとめます．
-
-**任意 (余裕があれば v0.1 に入れる)**: 以下は小さいため，v0.1 に入れてもかまいません．入れた場合は README の表にも加えます．
-
-| ID           | 条件                                                                                                                                                                          |
-| ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `env-secret` | 名前が文字列リテラルの `env::var` / `var_os` / `env!` / `option_env!` で，機密パターン (`HOME`，`SSH_*`，`AWS_*`，`*_TOKEN`，`*SECRET*` など) に一致．`env::vars` / `vars_os` |
-| `unsafe`     | `unsafe` ブロック，`extern` ブロック，`asm!` / `global_asm!`                                                                                                                  |
-
-### 3.4 解析しない入力 (`unanalyzable`)
-
-| 入力                                                                               | 理由                                                      |
-| ---------------------------------------------------------------------------------- | --------------------------------------------------------- |
-| 構文エラー                                                                         | 解析できない．                                            |
-| サイズ上限 (既定 256 KiB) を超えるファイル                                         | 解析に使うスタックがサイズに比例して増える．位置なし．    |
-| 32 段を超える `use` のパス，128 段を超える関数呼び出しの入れ子                     | 後段の処理で時間やメモリが急増しうる．                    |
-| 128 バイトを超える識別子                                                           | `use` の項目ごとにパスを複製し，メモリを使い切りうる．    |
-| 外部ファイルの `mod foo;` (`#[path]` 付きを含む)                                   | 読み込まない．インラインの `mod foo { .. }` は解析する．  |
-| `include!` / `include_str!` / `include_bytes!`                                     | 読み込まない．                                            |
-| `std`，`std::process`，`std::fs`，`std::env`，`std::os` 配下からのグロブインポート | 未修飾の名前 (`write(..)`，`temp_dir()`) を照合できない． |
-| `include!` 類を改名する `use` (`use std::include as inc;`)                         | 改名後の呼び出しを名前で照合できない．パスの末尾で照合．  |
-| 上限を超えて重ねた `use` の別名 (§3.2)                                             | 照合しきれない名前が残る．位置なし．                      |
-| UTF-8 でないファイル                                                               | rustc もコンパイルできない．位置なし．                    |
-
-ルートファイル以外を読み込まないため，パッケージルート外を指すパス，隣接するクレートの読み込み，シンボリックリンクを考える必要がありません．`std::net` からのグロブインポートは `std::net` の使用として `net` になります．
-
-### 3.5 引数の判定 (同じ式の中のみ)
-
-引数の式だけを見て判定します．変数はたどりません．
-
-**program (`spawn`)**: 式が以下だけで組み立てられていれば許可します．
-
-- 文字列リテラル `"rustc"`．
-- 名前が文字列リテラル `"RUSTC"`，`"RUSTC_WRAPPER"`，`"RUSTC_WORKSPACE_WRAPPER"` の `env::var` / `env::var_os`．
-- これらをつなぐ形: 参照・参照外し，`?`，括弧，メソッド呼び出し (レシーバと引数のすべてを同じ規則で検査し，クロージャは本体を検査する)，`OsString::from`，`PathBuf::from`，`String::from`，`Some`，`Ok` の呼び出し．
-
-それ以外 (変数，他の関数呼び出し，フィールド，マクロ，他のリテラル) を含めば報告します．
-
-- 許可: `Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))`
-- 報告: `Command::new("git")`，`Command::new(rustc)` (変数)，`Command::new(cargo_env_var("RUSTC"))` (ヘルパー関数)
-
-変数経由の rustc 起動 (`let rustc = env::var("RUSTC")?; Command::new(rustc)`) も報告されます．過検出ですが，読めば判断できる短いコードがほとんどです．
-
-**書き込み先 (`fs-write`)**: 書き込み先の式の中に，以下の文字列リテラルがあれば報告します．式に含まれるマクロ (`format!` など) は，トークン列から文字列リテラルだけを拾います．
-
-- `/`，`\`，`~`，ドライブ文字 (`C:` など) で始まる．
-- `..` を含む．
-
-例:
-
-- 報告: `fs::write("/tmp/x", ..)`，`File::create(format!("/tmp/{}", name))`，`fs::copy(src, "../../x")`
-- 報告しない: `fs::write(out_dir.join("x"), ..)`，`fs::write(p, ..)` (変数，§2.1)
-
-## 4. 処理の流れ
+cargo-buildscan reads the build scripts of dependency crates **without running them**, and reports operations that deserve attention together with their location in the code. It reports only a predefined set of operations (a **denylist**). It does not decide whether code is malicious. It gives leads about which build scripts a human should read.
 
 ```
-Resolve -> Locate -> Load -> Parse -> Judge -> Report
+cargo metadata -> find dependency build scripts -> parse the syntax -> match rules -> output and exit code
+(Resolve)         (Locate)                         (Load / Parse)      (Judge)        (Report)
 ```
 
-- **Resolve**: `cargo metadata --format-version 1 --all-features` を `--filter-platform` なしで実行します．`--all-features` が有効にするのはワークスペースメンバーのフィーチャーのみであり，結果は `Cargo.lock` のパッケージ集合に一致します (小規模な例で確認済み，§9)．
-- **Locate**: kind に `custom-build` を含む target の `src_path` を得ます．`proc-macro` は未解析として一覧に記録します．build-dependency のパッケージ名を記録します (`net` のメタデータ判定に使う)．
-- **Load**: build script のルートファイルだけを読み込みます．サイズ超過は `unanalyzable`，読み込みの失敗 (I/O エラー) は status `error` とします．
-- **Parse**: `syn` (`full`，`visit`，`parsing`) と `proc-macro2` (`span-locations`) を使います．失敗は `unanalyzable` とします．§3.4 の入力もここで検出します．
-- **Judge**: `syn::visit` で走査し，§3.3 の finding を集めます．
-- **Report**: human 出力のみです．
+### 1.1 Example input and output
 
-構文解析と走査は再帰で行うため，深い入れ子を持つファイルはスタックを使い切ることがあります．その場合はプロセスごと異常終了 (abort) し，ほかのパッケージの結果も失われます．これを防ぐため，Locate から Judge までを大きいスタック (1 GiB．予約のみで，使った分しか消費しない) のスレッドで行います．必要なスタックはファイルサイズに比例するので，サイズ上限 (§3.4) とあわせて成り立ちます．debug ビルドは 1 段あたりの使用量が大きく，上限近くまで入れ子を詰めた入力では足りないことがあります．
+Suppose that the `build.rs` of a dependency crate `example-crate` has the following content.
 
-## 5. 出力の安全性
+```rust
+use std::{env, fs, process::Command};
 
-報告に含まれるクレート由来の文字列 (パス，パッケージ名，source，スニペット，`cargo metadata` の stderr) は攻撃者が制御できます．
+fn main() {
+    let path = env::temp_dir().join("x");
+    fs::write(&path, "data").unwrap();
+    Command::new("sh").arg(&path).status().unwrap();
+}
+```
 
-- 制御文字 (ANSI エスケープ，CR，Unicode の双方向制御文字など) をエスケープします．
-- スニペットは最大長で切り詰めます．
+Running `cargo buildscan` in a project that depends on this crate prints the following and returns exit code `1`.
 
-## 6. 依存方針
+```
+cargo-buildscan: 1 build script, 0 recognized, 1 reported, 0 errors
 
-サプライチェーン対策ツール自身の依存が多いと説得力がありません．
+[MEDIUM] example-crate 0.1.0 (/path/to/example-crate)
+  build.rs:4:16  fs-write   env::temp_dir
+  build.rs:6:5   spawn      Command::new("sh")
+```
 
-- 本クレートは build.rs を持ちません．
-- 直接の依存は `cargo_metadata`，`syn`，`proc-macro2`，`lexopt` に限り，dev-dependency は `insta` と `serde_json` (`cargo_metadata` の依存として既に含まれる) のみとします．`syn` と `proc-macro2` は `default-features = false` で必要な機能だけを有効にします．
-- `anyhow` / `thiserror` は直接使わず，エラー型は自前の enum とします．どちらも build script を持つためです．
-- lib + bin 構成としますが，lib の API は安定性を保証しません (`#[doc(hidden)]`)．
+The `fs::write` on line 5 is not reported. Its destination is the variable `path`, and the contents of variables are not examined ([2.1 Known limitations](#21-known-limitations)).
 
-## 7. テスト
+## 2. What it can and cannot do
 
-- **単体**: finding ごとに該当・非該当の両方．名前の照合と §3.5 の判定は個別に．
-- **fixture** (`tests/fixtures/`，誤ってビルドされないよう `.rs.txt` とする)．ルートファイル 1 つだけを解析するため，各 fixture は 1 ファイルです．
-  - `malicious/`: `proc-macro1` 型 (`net`，`fs-write`，`set-executable`，`spawn` がすべて出る)，§3.4 の入力．**動作するペイロードは含めず**，URL は `example.invalid` にします．
-  - `benign/`: 数件．cargo の環境変数を読んで `cargo:` を出力する，`RUSTC` で版を調べる，`OUT_DIR` に書く，など．
+**What it can do**
 
-## 8. v0.1 完了の定義
+- Analyze the root file of the build script of each dependency crate, except workspace members.
+- Report use of the network, granting of execute permission, starting of processes other than rustc, and writes that appear to be outside `OUT_DIR` ([3.3 Rules](#33-rules)).
+- Report inputs that it does not analyze as `unanalyzable`, instead of silently missing them ([3.4 Inputs that are not analyzed](#34-inputs-that-are-not-analyzed-unanalyzable)).
+- Return the result as an exit code ([5.2 Output](#52-output)).
 
-- [ ] README の CLI，終了コード，human 出力が動作します．
-- [ ] §3.3 の finding (任意を除く) と §3.4 の `unanalyzable` が実装され，該当・非該当のテストがあります．
-- [ ] `malicious/` の fixture で期待する finding がすべて出て，`benign/` の fixture が recognized になります．
-- [ ] README の「既知の限界」が §2.1 と一致しています．
+**What it cannot do**
 
-## 9. 未決事項
+- Decide whether code is malicious, stop a build, or isolate it in a sandbox.
+- Record or exclude reviewed build scripts. Everything is reported on every run.
+- Analyze anything other than the root file. It does not read external `mod` files, files included with `include!`, C sources, bundled executables, or the library side of build-dependencies.
+- Analyze proc macros. It only shows the number of crates.
+- Analyze the contents of macros, infer types, or track values through variables.
+- Evaluate `#[cfg(..)]`. All code is analyzed regardless of conditions.
 
-- `--all-features` の解決結果と `Cargo.lock` の一致を，複数メンバーのワークスペースやプラットフォーム固有の依存でも確認します (v0.2)．
-- 名前 `cargo-buildscan` が crates.io で空いているか，公開時に再確認します．
+**Attacks it is designed for**: Malicious build scripts published on crates.io that were written without this tool in mind. Even among these, it can miss things. **An attacker who knows the rules can evade it just by putting an operation inside a macro or behind a variable.**
 
-## 付録: v0.2 以降の候補
+**What it trusts**: `cargo`, the crates.io index, the user's environment variables, and the cargo configuration (including `.cargo/config.toml` of the project being scanned).
 
-- **許可リスト方式への移行**: build script から監視対象の操作を抽出し，定型の範囲 (rustc の起動，`OUT_DIR` への書き込み，許可リストの build-dependency など) で説明できないものをすべて報告します．関数内の由来の追跡，マクロ引数の解析，`exec-arg`，`build-dep`，`macro`，`env-dynamic` を含みます．設計の詳細は v0.1 縮小前の本書 (`git show 106126c:DESIGN.md`) にあります．
-- **ベースライン**: build script のハッシュによるレビュー済みの記録と `approve` サブコマンド．許可リスト方式で残る誤検知を吸収するために導入します．
-- **読み込みの拡張**: `mod` / `#[path]` / `include!` の解決，パッケージルート外の参照の判定．
-- **ルールの追加**: `OpenOptions`，リンク作成，`env-secret` / `unsafe` (v0.1 で未実装の場合)．
-- **出力と評価**: JSON 出力，CLI の E2E テスト，dogfooding，コーパス評価，cargo-deny の導入．
-- 同一ファイル内のヘルパー関数の展開，`--since`，`--filter-platform`，`--include-workspace`，`--show-recognized`，メタデータ由来のシグナル，SARIF 出力，proc macro の解析，cargo-vet / cargo-deny との連携．
+### 2.1 Known limitations
+
+The following are not reported.
+
+**Operations and crates that are not on the list**
+
+- Reading files or environment variables, writing through `OpenOptions`, creating links, and FFI (calling functions written in other languages).
+- Arguments that specify an external program, such as `cc::Build::compiler`, `cargo:rustc-link-arg`, and arguments passed when starting rustc (`Command::new("rustc").arg("-Clinker=..")`).
+- Network access through `tokio::net` or `socket2`, starting processes through `duct` or `libc::system`, writing through `fs_err::write`, and so on. However, items whose trailing names are the same as a watched item (such as `tokio::process::Command::new`) do match ([3.2 Name matching](#32-name-matching)).
+- Granting execute permission without the names `set_mode`, `from_mode`, or `set_permissions` appearing. This includes extracting archives (`tar`, `zip`, and so on), permissions carried over by `fs::copy`, `mode(0o755)` of `OpenOptions`, and `libc::chmod`. Starting the `chmod` command becomes `spawn`, not `set-executable`.
+
+**Limitations that depend on how the code is written**
+
+- Operations inside macros (`println!("{:?}", Command::new("sh").spawn())`). There are two exceptions: the `include!` family and external `mod` declarations, and strings in macros within a write destination expression.
+- Write destinations passed through a variable (`let p = "/tmp/x"; fs::write(p, ..)`).
+- Writes to relative paths that do not contain `..` (`fs::write("src/generated.rs", ..)`). These write into the package source, not `OUT_DIR`.
+- Aliases made with `type` (`C::new("sh")` after `type C = std::process::Command;`).
+- `use` aliases that are used through `self::`, `crate::`, or an inline `mod` (`self::C::new("sh")` after `use std::process::Command as C;`). This is because only the first segment of a path is replaced with its alias.
+
+**Limitations that depend on the scope**
+
+- Build scripts of `path` dependencies inside the workspace directory. They are out of scope because cargo automatically treats them as workspace members.
+- Processing placed in the library side of a build-dependency or in external files.
+- A build-dependency on an HTTP crate in a crate that has no build script.
+
+If there are too many `use` aliases to match them all, `unanalyzable` is reported, but the report does not show which operations are hidden.
+
+### 2.2 False positives
+
+Legitimate code is also reported. The main cases are as follows.
+
+- **Starting rustc through a variable or helper function** (`let rustc = env::var("RUSTC")?; Command::new(rustc)`). This is the most common false positive.
+- **Something else with the same name.** Types are not checked, so `clap::Command::new("app")` also becomes `spawn`.
+- **Concatenating a string to `OUT_DIR`.** `fs::write(out + "/gen.rs", ..)` and `concat!(env!("OUT_DIR"), "/gen.rs")` become `fs-write` because they contain a literal that starts with `/`. `out.join("gen.rs")` and `format!("{}/gen.rs", out)` are not reported.
+- **Unused code.** Code inside `#[cfg(windows)]` or `#[cfg(test)]` is also reported.
+
+A finding is created for each occurrence. If the code has both `use std::net::TcpStream;` and `TcpStream::connect(..)`, there are 2 `net` findings.
+
+## 3. How detection works
+
+### 3.1 Basic approach
+
+1. Parse the single root file, and walk its syntax tree with a visitor.
+2. If an operation that meets the conditions of a rule appears, make it a finding.
+3. Make inputs that are not analyzed findings as well. Complex inputs are not forced through analysis. They are reported to a human instead.
+4. If there is at least one finding, the build script is reported. Otherwise, it is recognized.
+
+When a watched item appears in a form that cannot be judged, the handling depends on whether legitimate build scripts often use that form.
+
+- **Common forms are not reported.** Example: `fs::write(p, ..)`, which uses a variable as the destination.
+- **Rare forms are reported.** Example: `let f = fs::write;`, which uses a function as a value.
+- **The program of `spawn` is an exception.** Using a variable is common, but it is reported because the program being started is unknown.
+
+### 3.2 Name matching
+
+`syn` handles only syntax and does not resolve what a name refers to. For this reason, a table of aliases is built from `use`, and paths are replaced before they are matched (`names.rs`).
+
+When `C::new("sh")` appears in a file that has `use std::process::Command as C;`, the steps are as follows.
+
+| Step                               | Value                                                                  |
+| ---------------------------------- | ---------------------------------------------------------------------- |
+| Original path                      | `["C", "new"]`                                                         |
+| Alias table                        | `C` → `["std", "process", "Command"]`                                  |
+| Candidates used for matching       | `["C", "new"]`, `["std", "process", "Command", "new"]`                 |
+| Match against `["Command", "new"]` | The end of the second candidate matches, so the `spawn` check proceeds |
+
+**Alias table**
+
+- It is built from every `use` that is not a glob (`*`), and from `extern crate .. as ..`.
+- Module and function scopes are not distinguished. If a name has more than one candidate, all of them are matched.
+- If an alias itself starts with another alias (`use std::process as p; use p::Command;`), it is followed and added to the candidates.
+- The `r#` of identifiers and the leading `::` of paths are removed.
+- To limit processing time and memory, following aliases is repeated at most 4 times, a name can have at most 64 candidates, and one round of following can create at most 16,384 paths. If some candidates remain unmatched, the result is `unanalyzable`.
+
+**How matching works**
+
+| Target                    | Method                        | Example                                                                                                                    |
+| ------------------------- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------- |
+| Functions                 | The end of the path matches   | `Command::new` matches both `std::process::Command::new` and `x::Command::new`                                             |
+| Modules                   | The start of the path matches | `std::net` matches `std::net::TcpStream`                                                                                   |
+| HTTP crates               | The first segment matches     | `ureq` matches `ureq::get`. A single-segment `curl` cannot be told apart from a variable, so it is ignored except in `use` |
+| Names in `set-executable` | The last segment matches      | `set_permissions` matches `fs::set_permissions`                                                                            |
+| Method calls              | The method name matches       | `perms.set_mode(0o755)`. The type of the receiver (the left side of `.`) is not checked                                    |
+
+### 3.3 Rules
+
+Severity is used only for display order and does not affect the exit code.
+
+| ID               | Severity | Reported when                                                                                                                                                       |
+| ---------------- | -------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `net`            | high     | `std::net`, `std::os::unix::net`, or a known HTTP crate is used (including `use` and `extern crate`). A known HTTP crate is a build-dependency (no location)        |
+| `set-executable` | high     | A function or method named `set_mode`, `from_mode`, or `set_permissions` is used (including `use`). The value of the permissions being set is not examined          |
+| `unanalyzable`   | high     | The input is one of those in [3.4 Inputs that are not analyzed](#34-inputs-that-are-not-analyzed-unanalyzable)                                                      |
+| `spawn`          | medium   | `Command::new` is called with a program (the first argument) that cannot be determined to be rustc. `Command::new` is used as a value                               |
+| `fs-write`       | medium   | `env::temp_dir` or `env::home_dir` is used (including `use`). The destination of a write function contains a dangerous literal. A write function is used as a value |
+
+- **Known HTTP crates**: `reqwest`, `ureq`, `curl`, `hyper`, `attohttpc`, `minreq`, `isahc`, `surf`, `http_req`.
+- **Write functions**: `fs::write`, `File::create`, `File::create_new`, `fs::create_dir`, `fs::create_dir_all`, `fs::remove_file`, `fs::remove_dir`, `fs::remove_dir_all`, `fs::copy` (the second argument is examined), `fs::rename` (both arguments are examined).
+- **`env::temp_dir` and `env::home_dir`** are reported whether or not they are used for writing. Legitimate build scripts write to `OUT_DIR` and rarely use these functions. This also catches writes that go through a variable ([1.1 Example input and output](#11-example-input-and-output)).
+- **build-dependencies** are judged by the original package name returned by `cargo metadata`. They are recognized even if they are renamed in `Cargo.toml` (`r = { package = "ureq" }`). Only crates whose build script could be read are covered.
+
+The watched names and limits are collected in [src/config.rs](src/config.rs), except for the alias limits, which are in `names.rs`.
+
+### 3.4 Inputs that are not analyzed (`unanalyzable`)
+
+**Inputs that stop the analysis of the file.** This is then the only finding for the code, and no other operations are reported.
+
+| Input                                                          | Reason                                                                  |
+| -------------------------------------------------------------- | ----------------------------------------------------------------------- |
+| A file larger than 256 KiB (no location)                       | The stack needed for analysis grows in proportion to the file size      |
+| A file that is not UTF-8 (no location)                         | rustc cannot compile it either                                          |
+| A syntax error                                                 | A syntax tree cannot be built                                           |
+| A `use` path deeper than 32 levels, not counting the last name | Later processing could take a sharply growing amount of time or memory  |
+| Function calls nested more than 128 levels deep                | Same as above                                                           |
+| An identifier longer than 128 bytes                            | The path is copied for each item in a `use`, which could exhaust memory |
+
+**Inputs that are reported while the rest of the analysis continues**
+
+| Input                                                                                                       | Reason                                                         |
+| ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `mod foo;` in an external file (including with `#[path]`)                                                   | The file is not loaded. An inline `mod foo { .. }` is analyzed |
+| `include!`, `include_str!`, `include_bytes!`                                                                | The file is not loaded                                         |
+| A `use` that renames one of the `include!` family (`use std::include as inc;`)                              | The renamed `inc!(..)` cannot be matched by name               |
+| A glob import from `std`, or from `std::process`, `std::fs`, `std::env`, `std::os`, and anything under them | Unqualified names such as `write(..)` cannot be matched        |
+| `use` aliases beyond the limits (no location)                                                               | Some names remain that cannot be fully matched                 |
+
+- External `mod` declarations and the `include!` family are searched for in the token stream, even inside macro arguments and `macro_rules!`.
+- `use std::net::*;` becomes `net`, not `unanalyzable`. `use std::os::unix::net::*;` matches both, so there are 2 findings.
+
+### 3.5 Checking arguments
+
+`spawn` and `fs-write` are judged only from what is written in the argument expression.
+
+**Program (`spawn`)**: If the expression consists only of the following, it is treated as starting rustc and is not reported.
+
+- The string literal `"rustc"`.
+- `env::var` or `env::var_os` reading `"RUSTC"`, `"RUSTC_WRAPPER"`, or `"RUSTC_WORKSPACE_WRAPPER"`.
+- Forms that wrap these: references, dereferences, `?`, parentheses, closures, method calls, `OsString::from`, `PathBuf::from`, `String::from`, `Some`, and `Ok`. For a method call, the receiver and all arguments are checked by the same rules. For a closure, the body is checked.
+
+| Input                                                                    | Result                                        |
+| ------------------------------------------------------------------------ | --------------------------------------------- |
+| `Command::new("rustc")`                                                  | Not reported                                  |
+| `Command::new(env::var_os("RUSTC").unwrap_or_else(\|\| "rustc".into()))` | Not reported                                  |
+| `Command::new("git")`                                                    | `spawn` `Command::new("git")`                 |
+| `Command::new(rustc)` (variable)                                         | `spawn` `Command::new (program is not rustc)` |
+| `Command::new(env!("RUSTC"))` (macro)                                    | `spawn` `Command::new (program is not rustc)` |
+
+**Write destination (`fs-write`)**: The call is reported if the expression contains one of the following string literals. For macros (such as `format!`), string literals are taken from the token stream.
+
+- A literal that starts with `/`, `\`, `~`, or a drive letter (such as `C:`).
+- A literal that contains `..`.
+
+| Input                                    | Result                                                   |
+| ---------------------------------------- | -------------------------------------------------------- |
+| `fs::write("/tmp/x", ..)`                | `fs-write` `fs::write ("/tmp/x" is outside OUT_DIR)`     |
+| `File::create(format!("/tmp/{}", name))` | `fs-write` `File::create ("/tmp/{}" is outside OUT_DIR)` |
+| `fs::copy(src, "../../x")`               | `fs-write` `fs::copy ("../../x" is outside OUT_DIR)`     |
+| `fs::write(out_dir.join("x"), ..)`       | Not reported                                             |
+| `fs::write(p, ..)` (variable)            | Not reported                                             |
+
+## 4. Processing flow
+
+`main.rs` parses the arguments, and `scan.rs` calls the following stages in order.
+
+| Stage        | Location               | Main functions                                                   | Input → output                                  |
+| ------------ | ---------------------- | ---------------------------------------------------------------- | ----------------------------------------------- |
+| Resolve      | `resolve.rs`           | `run`, `dependencies`                                            | `ScanOpts` → `Metadata` → dependency `Package`s |
+| Locate       | `locate.rs`            | `locate`                                                         | `Package` → `Located`                           |
+| Load / Parse | `load.rs`, `source.rs` | `load`, `parse`                                                  | `BuildScript` → `Loaded`                        |
+| Judge        | `names.rs`, `judge/`   | `Aliases::build`, `forbidden_globs`, `renamed_includes`, `judge` | syntax tree → `Vec<Finding>`                    |
+| Report       | `report/`              | `human::render`                                                  | `ScanResult` → `String`                         |
+
+- **Resolve**: Runs `cargo metadata --all-features` and selects the packages that are not workspace members. Packages are not filtered by platform, so dependencies that your own build does not use are included.
+- **Locate**: Extracts the path of the build script, whether the package is a proc macro, and the names of its build-dependencies.
+- **Load / Parse**: Reads the root file and builds a syntax tree. Of the inputs in [3.4 Inputs that are not analyzed](#34-inputs-that-are-not-analyzed-unanalyzable), those that stop the analysis, external `mod` declarations, and the `include!` family are detected here.
+- **Judge**: Builds the alias table, walks the syntax tree, and matches it against the rules. Of the inputs in [3.4 Inputs that are not analyzed](#34-inputs-that-are-not-analyzed-unanalyzable), those that can be determined from `use` are also detected here.
+- **Report**: Sorts the results and turns them into a string.
+
+If a file cannot be read, it is recorded as an error and the scan continues. The whole run fails with exit code 2 only for invalid arguments or a failure of `cargo metadata`.
+
+### 4.1 Result types
+
+```
+ScanResult
+├─ proc_macros: usize                number of proc macro crates
+└─ scripts: Vec<ScriptReport>        result for each build script
+   └─ outcome: Outcome
+      ├─ Analyzed(Vec<Finding>)      recognized if empty, reported if there is 1 or more
+      └─ Error(String)               reason why reading failed
+```
+
+recognized / reported / error is not stored but derived from `Outcome`. This makes it impossible to create a contradiction such as "reported, but with 0 findings".
+
+### 4.2 How rules are called
+
+The visitor in `judge/mod.rs` walks the syntax tree and notifies each rule of what it finds through the hooks (functions called at specific points) of the `Check` trait. Each rule implements only the hooks it needs.
+
+| Hook           | Called for                                             | Used by                                    |
+| -------------- | ------------------------------------------------------ | ------------------------------------------ |
+| `path`         | Any occurrence of a path, including in `use` and types | All rules                                  |
+| `call`         | A function call `f(..)`                                | `spawn`, `fs-write` (to examine arguments) |
+| `method_call`  | A method call `x.f(..)`                                | `set-executable`                           |
+| `extern_crate` | `extern crate ..;`                                     | `net`                                      |
+| `macro_call`   | A macro call `m!(..)`                                  | None                                       |
+
+A path is passed as a `PathRef`, which holds the original notation, the candidates after alias replacement, and the location. The `path` hook also receives how the path appears (`PathPos`), which distinguishes `Callee` (the function side of a call), `Value` (a value), `Use` (a `use` statement), and `Other` (types and so on). Paths inside attributes are not notified.
+
+### 4.3 Reserving the stack
+
+Parsing and walking are recursive. If deep nesting exhausts the stack, the whole process terminates abnormally (aborts), and the results for other crates are lost as well. To prevent this, everything from Locate to Judge runs in a thread that reserves a 1 GiB stack. Only the memory that is actually used is consumed.
+
+The stack that is needed is proportional to the file size, so this works in combination with the 256 KiB limit. Debug builds use more stack per level, and abort on a file with parentheses nested close to the limit.
+
+## 5. Input and output
+
+### 5.1 Input
+
+- **Arguments**: `--manifest-path`, `--locked`, and `--offline` are passed to `cargo metadata`. They are listed in the [README](README.md#command).
+- **Files that are read**: Only the root file of the build script of each dependency crate. If `build` in `Cargo.toml` points outside the package, or if the file is a symbolic link, the file it points to is read.
+- **What is executed**: Only `cargo metadata`. Build scripts are not run. However, cargo starts rustc internally, so a program set as `rustc-wrapper` in `.cargo/config.toml` **is executed**.
+
+### 5.2 Output
+
+Results are written to standard output, and errors in the tool itself to standard error. The format is as shown in [1.1 Example input and output](#11-example-input-and-output).
+
+- For recognized, only the count is shown.
+- Build scripts are sorted by severity (that of the most severe finding), name, and version, with errors placed last.
+- Findings are sorted by file name and location. A location is a line and a column (in characters), both counted from 1.
+- A finding without a location shows only the file name, without a line and column (``Cargo.toml  net  build-dependency `ureq` ``).
+
+| Exit code | Meaning                                                                                   |
+| --------- | ----------------------------------------------------------------------------------------- |
+| 0         | There are no reported or error build scripts (showing help or the version also returns 0) |
+| 1         | There is at least one reported or error build script                                      |
+| 2         | Invalid arguments, or a failure of `cargo metadata`                                       |
+
+### 5.3 Output safety
+
+An attacker can control crate names, paths, code fragments, and errors from `cargo metadata`. To prevent them from spoofing what the terminal shows, the following processing is applied before display (`report/sanitize.rs`).
+
+- Control characters (such as ANSI escapes), bidirectional control characters (characters that change the direction of text), and zero-width characters are escaped in the form `\u{1b}`.
+- `message` is truncated to 200 characters. It is truncated before it is escaped, so that an escape is never cut in the middle.
+
+A finding also holds the source code of its line (`snippet`), but this is not used for display.
+
+## 6. Dependency policy
+
+Because this tool examines the supply chain, it keeps its own dependencies few.
+
+| Dependency       | Purpose                                                 |
+| ---------------- | ------------------------------------------------------- |
+| `cargo_metadata` | Running `cargo metadata` and reading its result         |
+| `syn`            | Parsing and the visitor                                 |
+| `proc-macro2`    | Getting token streams and locations (lines and columns) |
+| `lexopt`         | Parsing arguments                                       |
+| `insta`          | Development only. Snapshot tests of the output          |
+| `serde_json`     | Development only. Creating metadata for tests           |
+
+- For `syn` and `proc-macro2`, default features are disabled and only the necessary features are enabled.
+- This crate has no build script. `anyhow` and `thiserror` have build scripts, so they are not used directly, and the error type is defined in `error.rs`.
+- The crate is split into a lib and a bin, but the lib exists only for the bin and tests, and its API is not guaranteed to be stable.
+
+## 7. Tests
+
+- **Unit tests**: Located at the end of the module they test. For each rule, they check both code that is reported and code that is not.
+- **Fixture tests**: Each build script in `tests/fixtures/` is analyzed one file at a time, and the rules and lines are compared with the expected values written in comments in the file. The extension is `.rs.txt` so that the files are not built by mistake.
+  - `malicious/`: Expected findings are written like `//~ net`. These are synthetic examples that imitate only the structure, and they contain no working payload. `proc_macro1.rs.txt` is not a reproduction of the actual attack code either.
+  - `benign/`: Files that should have 0 findings.
+- **Self-scan**: Scans this repository itself and checks that no file fails to be read. The contents of the findings are not compared.
+
+Some tests run `cargo metadata` with `--offline`, so `cargo fetch --locked` must be run first.
+
+## 8. Where to look when making changes
+
+| What you want to change                        | Where to look                                                                                                                                                                                                 |
+| ---------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Watched names, HTTP crates, limits             | `config.rs`                                                                                                                                                                                                   |
+| Conditions of existing rules                   | `judge/net.rs`, `judge/set_executable.rs`, `judge/spawn.rs`, `judge/fs_write.rs`                                                                                                                              |
+| Adding a rule                                  | `Rule` (ID and severity) and `CHECKS` (the list of rules) in `judge/mod.rs`, and a `judge/<rule>.rs` that implements `Check`. Also add the ID and severity to the `rule_ids_and_severities_match_readme` test |
+| Name matching, aliases                         | `names.rs`, `PathRef` in `judge/mod.rs`                                                                                                                                                                       |
+| Inputs that become `unanalyzable`              | `load.rs` (files, `mod`, the `include!` family, nesting), `names.rs` (globs, renames, alias limits)                                                                                                           |
+| Which packages are covered                     | `resolve.rs`, `locate.rs`                                                                                                                                                                                     |
+| How stages are connected, statuses, exit codes | `scan.rs`. Exit code 2 is in `main.rs`                                                                                                                                                                        |
+| Display                                        | `report/human.rs`. Escaping is in `report/sanitize.rs`                                                                                                                                                        |
+| Arguments, errors                              | `cli.rs`, `error.rs`                                                                                                                                                                                          |
+
+When you change detection, update this document and the README as well. "Known limitations" in the README corresponds to [2.1 Known limitations](#21-known-limitations).

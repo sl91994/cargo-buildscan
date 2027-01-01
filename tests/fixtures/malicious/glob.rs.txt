@@ -1,11 +1,12 @@
-// 監視対象のモジュールからのグロブインポート
-use std::collections::*; // 監視対象ではない
+// Glob imports from watched modules
+use std::collections::*; // not watched
 use std::fs::*; //~ unanalyzable
 use std::net::*; //~ net
 use std::process::*; //~ unanalyzable
 
 fn main() {
-    // 未修飾の名前は `fs::write` と照合できない．このため `use` の行で報告する
+    // The unqualified name cannot be matched with `fs::write`, so the `use` line is reported
+    // instead
     let _ = write("/tmp/example", "placeholder");
 
     let map: HashMap<u8, u8> = HashMap::new();
