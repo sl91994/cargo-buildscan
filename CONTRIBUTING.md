@@ -2,6 +2,8 @@
 
 Thank you for your interest in contributing.
 
+This project follows a [Code of Conduct](CODE_OF_CONDUCT.md). By participating, you agree to uphold it.
+
 **Please follow the templates when you open an issue or a pull request, and write in English.** GitHub loads them automatically.
 
 ## Issues
