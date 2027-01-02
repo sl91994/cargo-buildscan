@@ -1,6 +1,10 @@
 # cargo-buildscan
 
 [![CI](https://github.com/sl91994/cargo-buildscan/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/sl91994/cargo-buildscan/actions/workflows/ci.yml)
+[![Crates.io](https://img.shields.io/crates/v/cargo-buildscan.svg)](https://crates.io/crates/cargo-buildscan)
+[![Minimum Stable Rust Version](https://img.shields.io/badge/Rust-1.98.1-blue?color=fc8d62&logo=rust)](https://blog.rust-lang.org/2026/09/03/Rust-1.98.1/)
+[![dependency status](https://deps.rs/repo/github/sl91994/cargo-buildscan/status.svg)](https://deps.rs/repo/github/sl91994/cargo-buildscan)
+
 
 A `cargo` subcommand that statically analyzes the **build scripts (`build.rs`)** of dependency crates **without running them**. It reports operations that deserve attention, such as using the network, granting execute permission, starting processes other than rustc, and writing to absolute paths, together with their location in the code.
 
